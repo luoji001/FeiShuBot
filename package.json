@@ -1,0 +1,42 @@
+{
+  "name": "feishu-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Feishu (Lark) connection, WebSocket event listener, CLI operations, and MCP integration",
+  "type": "module",
+  "bin": {
+    "feishu-cli": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "listen": "tsx src/listener.ts",
+    "listen:prod": "node dist/listener.js",
+    "cli": "tsx src/cli.ts",
+    "health": "tsx src/cli.ts health",
+    "atme:auth": "tsx src/atMeTodo/cli.ts auth",
+    "atme:dry-run": "tsx src/atMeTodo/cli.ts once --dry-run",
+    "atme:once": "tsx src/atMeTodo/cli.ts once",
+    "atme:run": "tsx src/atMeTodo/cli.ts run",
+    "atme:run:prod": "node dist/atMeTodo/cli.js run",
+    "atme:status": "tsx src/atMeTodo/cli.ts status",
+    "taskwatch:dry-run": "tsx src/taskWatch/cli.ts once --dry-run",
+    "taskwatch:once": "tsx src/taskWatch/cli.ts once",
+    "taskwatch:run": "tsx src/taskWatch/cli.ts run",
+    "taskwatch:run:prod": "node dist/taskWatch/cli.js run",
+    "taskwatch:status": "tsx src/taskWatch/cli.ts status",
+    "mcp": "bash scripts/run-mcp.sh",
+    "mcp:login": "bash scripts/login-mcp.sh",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/lark-mcp": "latest",
+    "@larksuiteoapi/node-sdk": "latest",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

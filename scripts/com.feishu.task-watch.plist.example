@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.feishu.task-watch</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/pengzhan/.nvm/versions/node/v26.14.0/bin/node</string>
+    <string>/Users/pengzhan/xingchenghaoyu/feishu/dist/taskWatch/cli.js</string>
+    <string>run</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/pengzhan/xingchenghaoyu/feishu</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/pengzhan/.nvm/versions/node/v26.14.0/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>KeepAlive</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/pengzhan/xingchenghaoyu/feishu/data/task-watch.launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/pengzhan/xingchenghaoyu/feishu/data/task-watch.launchd.err.log</string>
+</dict>
+</plist>
