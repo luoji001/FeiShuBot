@@ -23,6 +23,7 @@ import {
   formatFeishuApiError,
   parseFeishuTimestampMs,
   pollAtMeTodoOnce,
+  resolveEffectiveLookbackSeconds,
 } from '../src/atMeTodo/service.js';
 
 function makeTestConfig(tmpDir: string) {
@@ -503,6 +504,193 @@ test('pollAtMeTodoOnce supports dry-run, live task creation, dedup, self/bot fil
     assert.equal(fbImRes.searchBackendUsed, 'im_v1');
     assert.equal(fbImRes.matchedCount, 1);
     assert.equal(fbImRes.skippedSeenCount, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveEffectiveLookbackSeconds dynamically expands after sleep and caps at maxCatchup', () => {
+  const now = 1797840000_000;
+  // 正常 5s 轮询 -> 保持 600s
+  const normal = resolveEffectiveLookbackSeconds({
+    baseLookbackSeconds: 600,
+    maxCatchupSeconds: 86400,
+    lastSuccessPollMs: now - 5_000,
+    nowMs: now,
+  });
+  assert.equal(normal.effectiveLookbackSeconds, 600);
+  assert.equal(normal.isCatchup, false);
+
+  // Mac 休眠 2 小时 (7200s) -> 自动扩窗到 7320s
+  const slept = resolveEffectiveLookbackSeconds({
+    baseLookbackSeconds: 600,
+    maxCatchupSeconds: 86400,
+    lastSuccessPollMs: now - 7200_000,
+    nowMs: now,
+  });
+  assert.equal(slept.effectiveLookbackSeconds, 7320);
+  assert.equal(slept.isCatchup, true);
+
+  // 停机 3 天 -> 封顶 86400s
+  const longOutage = resolveEffectiveLookbackSeconds({
+    baseLookbackSeconds: 600,
+    maxCatchupSeconds: 86400,
+    lastSuccessPollMs: now - 3 * 86400_000,
+    nowMs: now,
+  });
+  assert.equal(longOutage.effectiveLookbackSeconds, 86400);
+  assert.equal(longOutage.isCatchup, true);
+
+  // 手动指定 --lookback -> 优先按手动值
+  const explicit = resolveEffectiveLookbackSeconds({
+    explicitLookbackSeconds: 1800,
+    baseLookbackSeconds: 600,
+    maxCatchupSeconds: 86400,
+    lastSuccessPollMs: now - 7200_000,
+    nowMs: now,
+  });
+  assert.equal(explicit.effectiveLookbackSeconds, 1800);
+});
+
+test('chat_scan catches @me replies inside old threads and expands lookback after sleep', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-atme-thread-'));
+  try {
+    const cfg = makeTestConfig(tmpDir);
+    const myOpenId = 'ou_me';
+    const t1 = 1797840000_000;
+    const t2 = t1 + 3600_000; // 模拟 Mac 休眠 1 小时
+
+    const fakeToken: StoredUserToken = {
+      access_token: 'u-valid',
+      refresh_token: 'u-refresh',
+      token_type: 'Bearer',
+      expires_at: t2 + 3600_000,
+      open_id: myOpenId,
+      name: '梁鹏展',
+      obtained_at: new Date(t1).toISOString(),
+    };
+
+    const threadCallParams: Array<Record<string, unknown>> = [];
+    const createdTitles: string[] = [];
+    let hasSleepReply = false;
+
+    const mockClient = {
+      request: async () => ({
+        code: 0,
+        data: {
+          items: [{ chat_id: 'oc_topic_group', name: '神兽问题跟踪', chat_mode: 'group' }],
+        },
+      }),
+      im: {
+        v1: {
+          message: {
+            list: async (payload: { params: Record<string, unknown> }) => {
+              const p = payload.params;
+              if (p.container_id_type === 'chat') {
+                // 带 start_time 时，老话题根消息不在当前窗口；无 start_time 时可发现老话题 thread_id
+                if (p.start_time) {
+                  return { code: 0, data: { items: [], has_more: false } };
+                }
+                return {
+                  code: 0,
+                  data: {
+                    items: [
+                      {
+                        message_id: 'om_thread_root_yesterday',
+                        thread_id: 'omt_old_thread_1',
+                        msg_type: 'text',
+                        create_time: String(t1 - 86400_000),
+                      },
+                    ],
+                    has_more: false,
+                  },
+                };
+              }
+              if (p.container_id_type === 'thread') {
+                threadCallParams.push(p);
+                // 确认 thread 请求绝不传 start_time / end_time
+                assert.equal(p.start_time, undefined);
+                assert.equal(p.end_time, undefined);
+                return {
+                  code: 0,
+                  data: {
+                    items: hasSleepReply
+                      ? [
+                          {
+                            message_id: 'om_thread_reply_new',
+                            chat_id: 'oc_topic_group',
+                            thread_id: 'omt_old_thread_1',
+                            msg_type: 'text',
+                            create_time: String(t2 - 1800_000), // 休眠期间 30 分钟前发出的楼中楼 @我
+                            sender: { id: 'ou_colleague', sender_type: 'user' },
+                            body: { content: JSON.stringify({ text: '@_user_1 楼中楼请帮忙看下线上超时' }) },
+                            mentions: [{ key: '@_user_1', id: myOpenId, name: '梁鹏展' }],
+                          },
+                        ]
+                      : [],
+                    has_more: false,
+                  },
+                };
+              }
+              return { code: 0, data: { items: [], has_more: false } };
+            },
+            get: async (payload: { path: { message_id: string } }) => ({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: payload.path.message_id,
+                    chat_id: 'oc_topic_group',
+                    msg_type: 'text',
+                    create_time: String(t2 - 1800_000),
+                    sender: { id: 'ou_colleague', sender_type: 'user', sender_name: '吴海宏' },
+                    body: { content: JSON.stringify({ text: '@_user_1 楼中楼请帮忙看下线上超时' }) },
+                    mentions: [{ key: '@_user_1', id: myOpenId, name: '梁鹏展' }],
+                  },
+                ],
+              },
+            }),
+          },
+          chat: { get: async () => ({ code: 0, data: { name: '神兽问题跟踪' } }) },
+        },
+      },
+      task: {
+        v2: {
+          task: {
+            create: async (payload: { data: { summary: string } }) => {
+              createdTitles.push(payload.data.summary);
+              return { code: 0, data: { task: { guid: 'guid_thread_1', summary: payload.data.summary } } };
+            },
+          },
+        },
+      },
+    } as unknown as lark.Client;
+
+    // 1. t1 时刻正常扫描写入 lastSuccessPollMs 水位
+    const r1 = await pollAtMeTodoOnce(cfg, {
+      dryRun: false,
+      nowMs: t1,
+      client: mockClient,
+      token: fakeToken,
+      logger: () => {},
+    });
+    assert.equal(r1.effectiveLookbackSeconds, 600);
+    assert.equal(r1.createdCount, 0);
+
+    // 2. 模拟 Mac 休眠 1 小时期间收到楼中楼 @我，并在 t2 醒来 -> 自动扩大回溯到 3720s 并捕获
+    hasSleepReply = true;
+    const r2 = await pollAtMeTodoOnce(cfg, {
+      dryRun: false,
+      nowMs: t2,
+      client: mockClient,
+      token: fakeToken,
+      logger: () => {},
+    });
+    assert.equal(r2.effectiveLookbackSeconds, 3720);
+    assert.equal(r2.threadsScanned, 1);
+    assert.equal(r2.createdCount, 1);
+    assert.equal(createdTitles[0], '楼中楼请帮忙看下线上超时');
+    assert.ok(threadCallParams.length >= 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -136,7 +136,7 @@ export async function runAtMeCli(argv: string[]): Promise<void> {
         console.log(JSON.stringify(result, null, 2));
       } else {
         console.log(
-          `\n[${dryRun ? 'dry-run' : 'once'}] 扫描完成 (backend=${result.searchBackendUsed})：窗口=${result.windowStartSec}~${result.windowEndSec}，扫描=${result.scannedCount}，命中=${result.matchedCount}，已跳过=${result.skippedSeenCount}，新建=${result.createdCount}，失败=${result.failedCount}`,
+          `\n[${dryRun ? 'dry-run' : 'once'}] 扫描完成 (backend=${result.searchBackendUsed}, lookback=${result.effectiveLookbackSeconds}s, threads=${result.threadsScanned})：窗口=${result.windowStartSec}~${result.windowEndSec}，扫描=${result.scannedCount}，命中=${result.matchedCount}，已跳过=${result.skippedSeenCount}，新建=${result.createdCount}，失败=${result.failedCount}`,
         );
         if (result.matchedCount === 0) {
           console.log('提示：当前时间窗口内没有命中的新消息；如需扩大回溯窗口可运行：npm run atme:dry-run -- --lookback 3600');
@@ -173,6 +173,7 @@ export async function runAtMeCli(argv: string[]): Promise<void> {
       const store = new SeenMessageStore(config.atMeTodo.seenDbPath);
       try {
         const now = Date.now();
+        const lastPollMs = store.getLastSuccessPollMs();
         console.log(
           JSON.stringify(
             {
@@ -182,8 +183,13 @@ export async function runAtMeCli(argv: string[]): Promise<void> {
               scope: config.atMeTodo.scope,
               pollIntervalSeconds: config.atMeTodo.pollIntervalSeconds,
               lookbackSeconds: config.atMeTodo.lookbackSeconds,
+              maxCatchupSeconds: config.atMeTodo.maxCatchupSeconds,
+              scanTopChats: config.atMeTodo.scanTopChats,
+              scanThreads: config.atMeTodo.scanThreads,
+              scanMaxThreads: config.atMeTodo.scanMaxThreads,
               searchMode: config.atMeTodo.searchMode,
               myOpenId: config.atMeTodo.myOpenId ?? token?.open_id ?? null,
+              lastSuccessPollAt: lastPollMs ? new Date(lastPollMs).toISOString() : null,
               token: token
                 ? {
                     file: config.atMeTodo.tokenFilePath,

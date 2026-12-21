@@ -21,6 +21,7 @@ export interface SearchHit {
   source: MessageSourceType;
   chatId?: string;
   chatName?: string;
+  threadId?: string;
   fromId?: string;
   senderType?: string;
   msgType?: string;
@@ -47,6 +48,11 @@ export interface AtMeCandidate {
   alreadySeen: boolean;
 }
 
+export interface ThreadDiscoveryCacheEntry {
+  fetchedAtMs: number;
+  threadIds: string[];
+}
+
 export interface PollOnceOptions {
   dryRun?: boolean;
   lookbackSeconds?: number;
@@ -56,11 +62,14 @@ export interface PollOnceOptions {
   seenStore?: SeenMessageStore;
   token?: StoredUserToken;
   logger?: (line: string) => void;
+  threadDiscoveryCache?: Map<string, ThreadDiscoveryCacheEntry>;
 }
 
 export interface PollCycleResult {
   dryRun: boolean;
   searchBackendUsed: 'chat_scan' | 'im_v1' | 'search_v2';
+  effectiveLookbackSeconds: number;
+  threadsScanned: number;
   windowStartSec: number;
   windowEndSec: number;
   scannedCount: number;
@@ -395,9 +404,43 @@ interface ChatListResponse {
   };
 }
 
+export function resolveEffectiveLookbackSeconds(params: {
+  explicitLookbackSeconds?: number;
+  baseLookbackSeconds: number;
+  maxCatchupSeconds: number;
+  lastSuccessPollMs: number | null;
+  nowMs: number;
+}): { effectiveLookbackSeconds: number; gapSeconds: number | null; isCatchup: boolean } {
+  if (params.explicitLookbackSeconds !== undefined) {
+    return {
+      effectiveLookbackSeconds: params.explicitLookbackSeconds,
+      gapSeconds: null,
+      isCatchup: params.explicitLookbackSeconds > params.baseLookbackSeconds,
+    };
+  }
+  if (params.lastSuccessPollMs !== null && params.nowMs > params.lastSuccessPollMs) {
+    const gapSeconds = Math.ceil((params.nowMs - params.lastSuccessPollMs) / 1000);
+    const expanded = Math.min(
+      params.maxCatchupSeconds,
+      Math.max(params.baseLookbackSeconds, gapSeconds + 120),
+    );
+    return {
+      effectiveLookbackSeconds: expanded,
+      gapSeconds,
+      isCatchup: expanded > params.baseLookbackSeconds,
+    };
+  }
+  return {
+    effectiveLookbackSeconds: params.baseLookbackSeconds,
+    gapSeconds: null,
+    isCatchup: false,
+  };
+}
+
 /**
  * 实时直扫最近活跃的群聊与私聊（GET /open-apis/im/v1/chats?types=p2p,group&sort_type=ByActiveTimeDesc
- * + GET /open-apis/im/v1/messages），完全绕过飞书 search/v2/message 搜索索引延迟。
+ * + GET /open-apis/im/v1/messages），并可选深入扫描活跃群聊的话题楼中楼回复（container_id_type=thread），
+ * 完全绕过飞书 search/v2/message 搜索索引延迟。
  */
 async function searchWithChatScan(
   client: lark.Client,
@@ -405,18 +448,29 @@ async function searchWithChatScan(
   myOpenId: string,
   windowStartSec: number,
   windowEndSec: number,
-  excludeBots: boolean,
-  scanTopChats: number,
-  chatNameCache: Map<string, string | undefined>,
-  log: (line: string) => void,
-  debugMode: boolean,
-): Promise<SearchHit[]> {
+  options: {
+    excludeBots: boolean;
+    scanTopChats: number;
+    scanThreads: boolean;
+    scanMaxThreads: number;
+    isCatchup: boolean;
+    nowMs: number;
+    chatNameCache: Map<string, string | undefined>;
+    threadDiscoveryCache: Map<string, ThreadDiscoveryCacheEntry>;
+    log: (line: string) => void;
+    debugMode: boolean;
+  },
+): Promise<{ hits: SearchHit[]; threadsScanned: number }> {
+  const effectiveTopChats = options.isCatchup
+    ? Math.min(50, options.scanTopChats * 2)
+    : Math.max(1, Math.min(options.scanTopChats, 50));
+
   const chatRes = await client.request<ChatListResponse>(
     {
       method: 'GET',
       url: '/open-apis/im/v1/chats',
       params: {
-        page_size: Math.max(1, Math.min(scanTopChats, 50)),
+        page_size: effectiveTopChats,
         sort_type: 'ByActiveTimeDesc',
         types: 'p2p,group',
         user_id_type: 'open_id',
@@ -432,99 +486,270 @@ async function searchWithChatScan(
   const chats = (chatRes.data?.items ?? []).filter((c) => Boolean(c.chat_id));
   for (const chat of chats) {
     if (chat.chat_id && chat.name) {
-      chatNameCache.set(chat.chat_id, chat.name);
+      options.chatNameCache.set(chat.chat_id, chat.name);
     }
   }
 
   const hits: SearchHit[] = [];
+  const discoveredThreads = new Map<string, { chatId: string; chatName?: string }>();
   const batchSize = 5;
+  const maxChatPages = options.isCatchup ? 5 : 1;
+  const chatPageSize = options.isCatchup ? 50 : 20;
+  const threadDiscoveryGroupLimit = options.isCatchup ? 10 : 6;
+  const threadDiscoveryCacheTtlMs = 30_000;
+  let groupOrdinal = 0;
 
-  for (let i = 0; i < chats.length; i += batchSize) {
-    const batch = chats.slice(i, i + batchSize);
+  const chatsWithOrdinal = chats.map((chat) => {
+    const isP2p = chat.chat_mode === 'p2p';
+    const ordinal = isP2p ? -1 : groupOrdinal++;
+    return { chat, isP2p, groupIndex: ordinal };
+  });
+
+  for (let i = 0; i < chatsWithOrdinal.length; i += batchSize) {
+    const batch = chatsWithOrdinal.slice(i, i + batchSize);
     const batchResults = await Promise.all(
-      batch.map(async (chat) => {
+      batch.map(async ({ chat, isP2p, groupIndex }) => {
         const chatId = chat.chat_id!;
-        const isP2p = chat.chat_mode === 'p2p';
         const matched: SearchHit[] = [];
+        const localThreadIds: string[] = [];
 
         try {
-          const msgRes = await client.im.v1.message.list(
-            {
-              params: {
-                container_id_type: 'chat',
-                container_id: chatId,
-                start_time: String(windowStartSec),
-                end_time: String(windowEndSec),
-                sort_type: 'ByCreateTimeDesc',
-                page_size: 20,
+          let pageToken: string | undefined;
+          for (let page = 0; page < maxChatPages; page += 1) {
+            const msgRes = await client.im.v1.message.list(
+              {
+                params: {
+                  container_id_type: 'chat',
+                  container_id: chatId,
+                  start_time: String(windowStartSec),
+                  end_time: String(windowEndSec),
+                  sort_type: 'ByCreateTimeDesc',
+                  page_size: chatPageSize,
+                  ...(pageToken ? { page_token: pageToken } : {}),
+                },
               },
-            },
-            lark.withUserAccessToken(accessToken),
-          );
+              lark.withUserAccessToken(accessToken),
+            );
 
-          if (msgRes.code !== undefined && msgRes.code !== 0) {
-            if (debugMode) {
-              log(`[debug] chat_scan 跳过会话 ${chat.name ?? chatId}: code=${msgRes.code} ${msgRes.msg ?? ''}`);
+            if (msgRes.code !== undefined && msgRes.code !== 0) {
+              if (options.debugMode) {
+                options.log(
+                  `[debug] chat_scan 跳过会话 ${chat.name ?? chatId}: code=${msgRes.code} ${msgRes.msg ?? ''}`,
+                );
+              }
+              break;
             }
-            return matched;
+
+            for (const msg of msgRes.data?.items ?? []) {
+              if (!isP2p && msg.thread_id) {
+                localThreadIds.push(msg.thread_id);
+              }
+              if (!msg.message_id || msg.deleted || msg.msg_type === 'system') {
+                continue;
+              }
+              const senderId = msg.sender?.id;
+              const senderType = msg.sender?.sender_type;
+              if (senderId && senderId === myOpenId) {
+                continue;
+              }
+              if (options.excludeBots && senderType === 'app') {
+                continue;
+              }
+
+              const mentionsMe = (msg.mentions ?? []).some((m) => m.id === myOpenId);
+              if (!isP2p && !mentionsMe) {
+                continue;
+              }
+
+              let preview = '';
+              if (msg.body?.content) {
+                const parsed = parseMessageContent(msg.msg_type ?? 'text', msg.body.content);
+                preview = replaceMentionsInText(parsed.text, msg.mentions);
+              }
+
+              matched.push({
+                messageId: msg.message_id,
+                source: isP2p ? 'p2p' : 'at_me',
+                chatId,
+                chatName: chat.name || undefined,
+                threadId: msg.thread_id || undefined,
+                fromId: senderId,
+                senderType,
+                msgType: msg.msg_type,
+                createTimeMs: parseFeishuTimestampMs(msg.create_time),
+                displayInfo: preview,
+                isP2pChat: isP2p,
+              });
+            }
+
+            if (!msgRes.data?.has_more || !msgRes.data?.page_token) {
+              break;
+            }
+            pageToken = msgRes.data.page_token;
           }
 
-          for (const msg of msgRes.data?.items ?? []) {
-            if (!msg.message_id || msg.deleted || msg.msg_type === 'system') {
-              continue;
+          // 发现近期旧话题（根消息早于当前窗口，但楼中楼刚有新回复导致该群跃升到活跃榜前列）
+          if (
+            options.scanThreads &&
+            !isP2p &&
+            groupIndex >= 0 &&
+            groupIndex < threadDiscoveryGroupLimit
+          ) {
+            const cached = options.threadDiscoveryCache.get(chatId);
+            if (cached && options.nowMs - cached.fetchedAtMs < threadDiscoveryCacheTtlMs) {
+              localThreadIds.push(...cached.threadIds);
+            } else {
+              const rootRes = await client.im.v1.message.list(
+                {
+                  params: {
+                    container_id_type: 'chat',
+                    container_id: chatId,
+                    sort_type: 'ByCreateTimeDesc',
+                    page_size: 20,
+                  },
+                },
+                lark.withUserAccessToken(accessToken),
+              );
+              const rootThreads: string[] = [];
+              if (rootRes.code === undefined || rootRes.code === 0) {
+                for (const m of rootRes.data?.items ?? []) {
+                  if (m.thread_id && !rootThreads.includes(m.thread_id)) {
+                    rootThreads.push(m.thread_id);
+                  }
+                }
+              }
+              options.threadDiscoveryCache.set(chatId, {
+                fetchedAtMs: options.nowMs,
+                threadIds: rootThreads,
+              });
+              localThreadIds.push(...rootThreads);
             }
-            const senderId = msg.sender?.id;
-            const senderType = msg.sender?.sender_type;
-            if (senderId && senderId === myOpenId) {
-              continue;
-            }
-            if (excludeBots && senderType === 'app') {
-              continue;
-            }
-
-            const mentionsMe = (msg.mentions ?? []).some((m) => m.id === myOpenId);
-            if (!isP2p && !mentionsMe) {
-              continue;
-            }
-
-            let preview = '';
-            if (msg.body?.content) {
-              const parsed = parseMessageContent(msg.msg_type ?? 'text', msg.body.content);
-              preview = replaceMentionsInText(parsed.text, msg.mentions);
-            }
-
-            matched.push({
-              messageId: msg.message_id,
-              source: isP2p ? 'p2p' : 'at_me',
-              chatId,
-              chatName: chat.name || undefined,
-              fromId: senderId,
-              senderType,
-              msgType: msg.msg_type,
-              createTimeMs: parseFeishuTimestampMs(msg.create_time),
-              displayInfo: preview,
-              isP2pChat: isP2p,
-            });
           }
         } catch (err) {
           if (isTokenExpiredError(err)) {
             throw err;
           }
-          if (debugMode) {
-            log(`[debug] chat_scan 拉取会话消息失败 ${chat.name ?? chatId}: ${formatFeishuApiError(err)}`);
+          if (options.debugMode) {
+            options.log(
+              `[debug] chat_scan 拉取会话消息失败 ${chat.name ?? chatId}: ${formatFeishuApiError(err)}`,
+            );
           }
         }
 
-        return matched;
+        return { matched, chatId, chatName: chat.name || undefined, localThreadIds };
       }),
     );
 
     for (const part of batchResults) {
-      hits.push(...part);
+      hits.push(...part.matched);
+      for (const tid of part.localThreadIds) {
+        if (!discoveredThreads.has(tid)) {
+          discoveredThreads.set(tid, { chatId: part.chatId, chatName: part.chatName });
+        }
+      }
     }
   }
 
-  return mergeSearchHits(hits);
+  let threadsScanned = 0;
+  if (options.scanThreads && discoveredThreads.size > 0) {
+    const windowStartMs = windowStartSec * 1000;
+    const maxThreads = options.isCatchup
+      ? Math.min(40, options.scanMaxThreads * 2)
+      : options.scanMaxThreads;
+    const threadEntries = Array.from(discoveredThreads.entries()).slice(0, maxThreads);
+    const threadPageSize = options.isCatchup ? 50 : 20;
+
+    for (let i = 0; i < threadEntries.length; i += batchSize) {
+      const batch = threadEntries.slice(i, i + batchSize);
+      const batchThreadHits = await Promise.all(
+        batch.map(async ([threadId, meta]) => {
+          const matched: SearchHit[] = [];
+          try {
+            // 飞书 thread 容器不支持 start_time / end_time，必须按时间倒序拉取后在客户端按时间窗过滤
+            const tRes = await client.im.v1.message.list(
+              {
+                params: {
+                  container_id_type: 'thread',
+                  container_id: threadId,
+                  sort_type: 'ByCreateTimeDesc',
+                  page_size: threadPageSize,
+                },
+              },
+              lark.withUserAccessToken(accessToken),
+            );
+            threadsScanned += 1;
+
+            if (tRes.code !== undefined && tRes.code !== 0) {
+              if (options.debugMode) {
+                options.log(
+                  `[debug] chat_scan 跳过话题 ${threadId}: code=${tRes.code} ${tRes.msg ?? ''}`,
+                );
+              }
+              return matched;
+            }
+
+            for (const msg of tRes.data?.items ?? []) {
+              const createdMs = parseFeishuTimestampMs(msg.create_time);
+              if (createdMs !== undefined && createdMs < windowStartMs) {
+                break;
+              }
+              if (!msg.message_id || msg.deleted || msg.msg_type === 'system') {
+                continue;
+              }
+              const senderId = msg.sender?.id;
+              const senderType = msg.sender?.sender_type;
+              if (senderId && senderId === myOpenId) {
+                continue;
+              }
+              if (options.excludeBots && senderType === 'app') {
+                continue;
+              }
+              const mentionsMe = (msg.mentions ?? []).some((m) => m.id === myOpenId);
+              if (!mentionsMe) {
+                continue;
+              }
+
+              let preview = '';
+              if (msg.body?.content) {
+                const parsed = parseMessageContent(msg.msg_type ?? 'text', msg.body.content);
+                preview = replaceMentionsInText(parsed.text, msg.mentions);
+              }
+
+              matched.push({
+                messageId: msg.message_id,
+                source: 'at_me',
+                chatId: msg.chat_id ?? meta.chatId,
+                chatName: meta.chatName,
+                threadId,
+                fromId: senderId,
+                senderType,
+                msgType: msg.msg_type,
+                createTimeMs: createdMs,
+                displayInfo: preview,
+                isP2pChat: false,
+              });
+            }
+          } catch (err) {
+            if (isTokenExpiredError(err)) {
+              throw err;
+            }
+            if (options.debugMode) {
+              options.log(
+                `[debug] chat_scan 拉取话题回复失败 ${threadId}: ${formatFeishuApiError(err)}`,
+              );
+            }
+          }
+          return matched;
+        }),
+      );
+
+      for (const part of batchThreadHits) {
+        hits.push(...part);
+      }
+    }
+  }
+
+  return { hits: mergeSearchHits(hits), threadsScanned };
 }
 
 function replaceMentionsInText(
@@ -730,11 +955,12 @@ async function executePollWithToken(
   seenStore: SeenMessageStore,
   options: {
     dryRun: boolean;
-    lookbackSeconds: number;
+    explicitLookbackSeconds?: number;
     searchMode: AtMeSearchMode;
     nowMs: number;
     log: (line: string) => void;
     chatNameCache: Map<string, string | undefined>;
+    threadDiscoveryCache: Map<string, ThreadDiscoveryCacheEntry>;
   },
 ): Promise<PollCycleResult> {
   const myOpenId = config.atMeTodo.myOpenId ?? token.open_id;
@@ -744,26 +970,47 @@ async function executePollWithToken(
     );
   }
 
+  const lastSuccessPollMs = seenStore.getLastSuccessPollMs();
+  const { effectiveLookbackSeconds, gapSeconds, isCatchup } = resolveEffectiveLookbackSeconds({
+    explicitLookbackSeconds: options.explicitLookbackSeconds,
+    baseLookbackSeconds: config.atMeTodo.lookbackSeconds,
+    maxCatchupSeconds: config.atMeTodo.maxCatchupSeconds,
+    lastSuccessPollMs,
+    nowMs: options.nowMs,
+  });
+
+  if (isCatchup && gapSeconds !== null) {
+    options.log(
+      `[at-me-todo] 检测到休眠/断网间隔 ${gapSeconds}s，自动扩大回溯窗口至 ${effectiveLookbackSeconds}s 进行补扫`,
+    );
+  }
+
   const windowEndSec = Math.floor(options.nowMs / 1000);
-  const windowStartSec = Math.max(0, windowEndSec - options.lookbackSeconds);
+  const windowStartSec = Math.max(0, windowEndSec - effectiveLookbackSeconds);
   const windowStartMs = windowStartSec * 1000;
 
   let hits: SearchHit[] = [];
+  let threadsScanned = 0;
   let backendUsed: 'chat_scan' | 'im_v1' | 'search_v2' = 'chat_scan';
 
+  const runChatScan = () =>
+    searchWithChatScan(client, token.access_token, myOpenId, windowStartSec, windowEndSec, {
+      excludeBots: config.atMeTodo.excludeBots,
+      scanTopChats: config.atMeTodo.scanTopChats,
+      scanThreads: config.atMeTodo.scanThreads,
+      scanMaxThreads: config.atMeTodo.scanMaxThreads,
+      isCatchup,
+      nowMs: options.nowMs,
+      chatNameCache: options.chatNameCache,
+      threadDiscoveryCache: options.threadDiscoveryCache,
+      log: options.log,
+      debugMode: config.logLevel === 'debug',
+    });
+
   if (options.searchMode === 'chat_scan') {
-    hits = await searchWithChatScan(
-      client,
-      token.access_token,
-      myOpenId,
-      windowStartSec,
-      windowEndSec,
-      config.atMeTodo.excludeBots,
-      config.atMeTodo.scanTopChats,
-      options.chatNameCache,
-      options.log,
-      config.logLevel === 'debug',
-    );
+    const scanRes = await runChatScan();
+    hits = scanRes.hits;
+    threadsScanned = scanRes.threadsScanned;
     backendUsed = 'chat_scan';
   } else if (options.searchMode === 'im_v1') {
     hits = await searchWithImV1(
@@ -786,20 +1033,11 @@ async function executePollWithToken(
     );
     backendUsed = 'search_v2';
   } else {
-    // auto: 优先活跃会话实时直扫 chat_scan（零搜索索引延迟），失败时回退 search_v2 -> im_v1
+    // auto: 优先活跃会话实时直扫 chat_scan（零搜索索引延迟 + 话题楼中楼），失败时回退 search_v2 -> im_v1
     try {
-      hits = await searchWithChatScan(
-        client,
-        token.access_token,
-        myOpenId,
-        windowStartSec,
-        windowEndSec,
-        config.atMeTodo.excludeBots,
-        config.atMeTodo.scanTopChats,
-        options.chatNameCache,
-        options.log,
-        config.logLevel === 'debug',
-      );
+      const scanRes = await runChatScan();
+      hits = scanRes.hits;
+      threadsScanned = scanRes.threadsScanned;
       backendUsed = 'chat_scan';
     } catch (scanErr) {
       if (isTokenExpiredError(scanErr)) {
@@ -931,9 +1169,15 @@ async function executePollWithToken(
     }
   }
 
+  if (!options.dryRun && failedCount === 0) {
+    seenStore.setLastSuccessPollMs(options.nowMs);
+  }
+
   return {
     dryRun: options.dryRun,
     searchBackendUsed: backendUsed,
+    effectiveLookbackSeconds,
+    threadsScanned,
     windowStartSec,
     windowEndSec,
     scannedCount: hits.length,
@@ -952,7 +1196,7 @@ export async function pollAtMeTodoOnce(
   options: PollOnceOptions = {},
 ): Promise<PollCycleResult> {
   const dryRun = Boolean(options.dryRun);
-  const lookbackSeconds = options.lookbackSeconds ?? config.atMeTodo.lookbackSeconds;
+  const explicitLookbackSeconds = options.lookbackSeconds;
   const searchMode = options.searchMode ?? config.atMeTodo.searchMode;
   const nowMs = options.nowMs ?? Date.now();
   const log = options.logger ?? createRunLogger(config.atMeTodo.runLogPath, true);
@@ -961,17 +1205,20 @@ export async function pollAtMeTodoOnce(
   const ownStore = !options.seenStore;
   const seenStore = options.seenStore ?? new SeenMessageStore(config.atMeTodo.seenDbPath);
   const chatNameCache = new Map<string, string | undefined>();
+  const threadDiscoveryCache =
+    options.threadDiscoveryCache ?? new Map<string, ThreadDiscoveryCacheEntry>();
 
   try {
     let token = options.token ?? (await ensureValidUserToken(config));
     try {
       return await executePollWithToken(config, client, token, seenStore, {
         dryRun,
-        lookbackSeconds,
+        explicitLookbackSeconds,
         searchMode,
         nowMs,
         log,
         chatNameCache,
+        threadDiscoveryCache,
       });
     } catch (err) {
       // 如果收到 token 失效错误且允许自动刷新，强制刷新一次后重试
@@ -980,11 +1227,12 @@ export async function pollAtMeTodoOnce(
         token = await ensureValidUserToken(config, { forceRefresh: true });
         return await executePollWithToken(config, client, token, seenStore, {
           dryRun,
-          lookbackSeconds,
+          explicitLookbackSeconds,
           searchMode,
           nowMs,
           log,
           chatNameCache,
+          threadDiscoveryCache,
         });
       }
       throw err;
@@ -1021,13 +1269,14 @@ export async function runAtMeTodoDaemon(
   const log = createRunLogger(config.atMeTodo.runLogPath, true);
   const client = createFeishuClient(config, { logToStderr: true });
   const seenStore = new SeenMessageStore(config.atMeTodo.seenDbPath);
+  const threadDiscoveryCache = new Map<string, ThreadDiscoveryCacheEntry>();
 
   let stopping = false;
   let running = false;
   let timer: NodeJS.Timeout | undefined;
 
   log(
-    `[at-me-todo] 启动常驻服务：interval=${pollIntervalSec}s, lookback=${lookbackSec}s, searchMode=${searchMode}, dryRun=${dryRun}, seenDb=${seenStore.dbPath}, log=${config.atMeTodo.runLogPath}`,
+    `[at-me-todo] 启动常驻服务：interval=${pollIntervalSec}s, lookback=${lookbackSec}s, maxCatchup=${config.atMeTodo.maxCatchupSeconds}s, scanThreads=${config.atMeTodo.scanThreads}(max=${config.atMeTodo.scanMaxThreads}), searchMode=${searchMode}, dryRun=${dryRun}, seenDb=${seenStore.dbPath}, log=${config.atMeTodo.runLogPath}`,
   );
 
   const runCycle = async () => {
@@ -1036,15 +1285,16 @@ export async function runAtMeTodoDaemon(
     try {
       const result = await pollAtMeTodoOnce(config, {
         dryRun,
-        lookbackSeconds: lookbackSec,
+        lookbackSeconds: options.lookbackSeconds,
         searchMode,
         client,
         seenStore,
         logger: log,
+        threadDiscoveryCache,
       });
       if (result.createdCount > 0 || result.failedCount > 0 || dryRun) {
         log(
-          `[at-me-todo] 本轮完成 (${result.searchBackendUsed})：扫描=${result.scannedCount}, 命中=${result.matchedCount}, 已跳过=${result.skippedSeenCount}, 新建=${result.createdCount}, 失败=${result.failedCount}`,
+          `[at-me-todo] 本轮完成 (${result.searchBackendUsed}, lookback=${result.effectiveLookbackSeconds}s, threads=${result.threadsScanned})：扫描=${result.scannedCount}, 命中=${result.matchedCount}, 已跳过=${result.skippedSeenCount}, 新建=${result.createdCount}, 失败=${result.failedCount}`,
         );
       }
     } catch (err) {

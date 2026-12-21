@@ -36,6 +36,10 @@ export class SeenMessageStore {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS seen_messages (
         message_id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
@@ -47,6 +51,28 @@ export class SeenMessageStore {
       );
       CREATE INDEX IF NOT EXISTS idx_seen_messages_created_at ON seen_messages(created_at DESC);
     `);
+  }
+
+  getMeta(key: string): string | null {
+    const stmt = this.db.prepare('SELECT value FROM meta WHERE key = ? LIMIT 1');
+    const row = stmt.get(key) as { value?: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setMeta(key: string, value: string): void {
+    const stmt = this.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)');
+    stmt.run(key, value);
+  }
+
+  getLastSuccessPollMs(): number | null {
+    const raw = this.getMeta('last_success_poll_ms');
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+
+  setLastSuccessPollMs(ms: number): void {
+    this.setMeta('last_success_poll_ms', String(Math.floor(ms)));
   }
 
   has(messageId: string): boolean {

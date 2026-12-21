@@ -15,6 +15,7 @@ export {
 
 export {
   FEEDBACK_COMMENT_PREFIXES,
+  formatDmWithContext,
   parseCommentCommand,
   parseTaskOrigin,
   type CommentCommandAction,
@@ -28,6 +29,7 @@ export {
   type CommentProcessStatus,
   type ProcessedCommentRecord,
   type TaskAckStatus,
+  type TaskDoneStatus,
   type WatchedTaskRecord,
 } from './taskWatch/store.js';
 
@@ -81,6 +83,7 @@ export {
   formatFeishuApiError,
   parseFeishuTimestampMs,
   pollAtMeTodoOnce,
+  resolveEffectiveLookbackSeconds,
   runAtMeTodoDaemon,
   type AtMeCandidate,
   type FeishuApiErrorInfo,
@@ -89,6 +92,7 @@ export {
   type PollOnceOptions,
   type RunDaemonOptions,
   type SearchHit,
+  type ThreadDiscoveryCacheEntry,
 } from './atMeTodo/service.js';
 
 export {

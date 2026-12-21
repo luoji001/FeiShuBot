@@ -66,10 +66,11 @@ function printHelp(): void {
   npm run taskwatch:run                      常驻轮询运行（默认每 5 秒扫一次）
   npm run taskwatch:status                   查看监听基线、机器人所在群、历史回执与评论指令记录
 
-待办评论区支持指令（仅响应本人评论，仅针对机器人所在群）：
-  /reply <内容>   或  /回复 <内容>           由机器人在原群引用回复自定义内容
-  /done           或  /完成  或  /reply      由机器人在原群引用回复固定完成话术模板
-  /ack            或  /回执                  由机器人在原群引用回复固定收到回执模板
+待办评论区支持指令（仅响应本人评论）：
+  /reply <内容>   或  /回复 <内容>           （群聊待办）由机器人在原群引用回复自定义内容
+  /done           或  /完成  或  /reply      （群聊待办）由机器人在原群引用回复固定完成话术模板
+  /ack            或  /回执                  （群聊待办）由机器人在原群引用回复固定收到回执模板
+  /dm <内容>      或  /私聊 <内容>           （私聊/群聊待办）由机器人附带来源上下文单独私聊原发送人
 
 高级参数:
   tsx src/taskWatch/cli.ts once [--dry-run] [--json]
@@ -99,7 +100,7 @@ export async function runTaskWatchCli(argv: string[]): Promise<void> {
         console.log(JSON.stringify(result, null, 2));
       } else {
         console.log(
-          `\n[${dryRun ? 'dry-run' : 'once'}] 待办扫描完成：未完成待办=${result.openTasksCount}，群聊待办=${result.groupTasksCount}，机器人所在群=${result.botChatsCount}，自动回执=${result.autoAckSentCount}，指令回复=${result.commentRepliesSentCount}，跳过=${result.skippedCount}，失败=${result.failedCount}`,
+          `\n[${dryRun ? 'dry-run' : 'once'}] 待办扫描完成：未完成待办=${result.openTasksCount}，群聊待办=${result.groupTasksCount}，机器人所在群=${result.botChatsCount}，自动回执=${result.autoAckSentCount}，指令回复=${result.commentRepliesSentCount}，完成回复=${result.completeRepliesSentCount}，跳过=${result.skippedCount}，失败=${result.failedCount}`,
         );
       }
 
@@ -135,11 +136,13 @@ export async function runTaskWatchCli(argv: string[]): Promise<void> {
 
       try {
         const baselineMs = store.getBaselineTimeMs();
+        const doneBaselineMs = store.getDoneBaselineTimeMs();
         console.log(
           JSON.stringify(
             {
               pollIntervalSeconds: config.taskWatch.pollIntervalSeconds,
               autoAck: config.taskWatch.autoAck,
+              autoDoneOnComplete: config.taskWatch.autoDoneOnComplete,
               ackTemplate: config.taskWatch.ackTemplate,
               doneTemplate: config.taskWatch.doneTemplate,
               feedbackComment: config.taskWatch.feedbackComment,
@@ -148,6 +151,7 @@ export async function runTaskWatchCli(argv: string[]): Promise<void> {
               botJoinedChats: botChats,
               ...(botChatsError ? { botChatsError } : {}),
               baselineTime: baselineMs ? new Date(baselineMs).toISOString() : null,
+              doneBaselineTime: doneBaselineMs ? new Date(doneBaselineMs).toISOString() : null,
               db: {
                 file: store.dbPath,
                 stats: store.getStats(),

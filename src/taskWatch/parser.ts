@@ -7,7 +7,7 @@ export interface ParsedTaskOrigin {
   senderName?: string;
 }
 
-export type CommentCommandAction = 'reply' | 'done' | 'ack';
+export type CommentCommandAction = 'reply' | 'done' | 'ack' | 'dm';
 
 export interface ParsedCommentCommand {
   action: CommentCommandAction;
@@ -22,7 +22,9 @@ export interface ReplyTemplates {
 
 export const FEEDBACK_COMMENT_PREFIXES = [
   '✅ 机器人已引用回复原群',
+  '✅ 机器人已私聊发送给',
   '⚠️ 无法回复原群',
+  '⚠️ 无法私聊发送',
 ];
 
 /**
@@ -81,9 +83,10 @@ export function parseTaskOrigin(description: string | undefined): ParsedTaskOrig
 
 /**
  * 解析待办评论区的机器人回复指令：
- * - `/reply 内容` 或 `/回复 内容` -> 自定义文本引用回复原消息
- * - `/reply`、`/回复`、`/done`、`/完成` -> 使用固定完成话术模板引用回复原消息
- * - `/ack`、`/回执` -> 使用固定收到回执模板引用回复原消息
+ * - `/reply 内容` 或 `/回复 内容` -> 自定义文本引用回复原群消息
+ * - `/reply`、`/回复`、`/done`、`/完成` -> 使用固定完成话术模板引用回复原群消息
+ * - `/ack`、`/回执` -> 使用固定收到回执模板引用回复原群消息
+ * - `/dm 内容` 或 `/私聊 内容` -> 由机器人单独私聊发给原消息发送人（自动附带来源上下文）
  */
 export function parseCommentCommand(
   rawContent: string | undefined,
@@ -99,13 +102,24 @@ export function parseCommentCommand(
     }
   }
 
-  const match = trimmed.match(/^\/(reply|回复|done|完成|ack|回执)(?:[\s:：]+([\s\S]*))?$/i);
+  const match = trimmed.match(/^\/(reply|回复|done|完成|ack|回执|dm|私聊)(?:[\s:：]+([\s\S]*))?$/i);
   if (!match) {
     return null;
   }
 
   const cmd = match[1].toLowerCase();
   const arg = (match[2] ?? '').trim();
+
+  if (cmd === 'dm' || cmd === '私聊') {
+    if (!arg) {
+      return null;
+    }
+    return {
+      action: 'dm',
+      rawCommand: `/${match[1]}`,
+      text: arg,
+    };
+  }
 
   if (cmd === 'ack' || cmd === '回执') {
     return {
@@ -136,4 +150,21 @@ export function parseCommentCommand(
     rawCommand: `/${match[1]}`,
     text: templates.doneTemplate,
   };
+}
+
+/**
+ * 为机器人私聊通知构造带来源上下文的正文，让收件人一目了然回复的是哪件事。
+ */
+export function formatDmWithContext(params: {
+  ownerName?: string;
+  taskSummary?: string;
+  replyText: string;
+}): string {
+  const who = params.ownerName?.trim() || '梁鹏展';
+  const summary = params.taskSummary?.trim() || '';
+  const body = params.replyText.trim();
+  if (summary) {
+    return `【${who}的待办回复】关于「${summary}」：\n${body}`;
+  }
+  return `【${who}的待办回复】\n${body}`;
 }

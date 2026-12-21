@@ -13,7 +13,10 @@ export interface AtMeTodoConfig {
   myOpenId?: string;
   pollIntervalSeconds: number;
   lookbackSeconds: number;
+  maxCatchupSeconds: number;
   scanTopChats: number;
+  scanThreads: boolean;
+  scanMaxThreads: number;
   redirectHost: string;
   redirectPort: number;
   scope: string;
@@ -27,6 +30,7 @@ export interface AtMeTodoConfig {
 export interface TaskWatchConfig {
   pollIntervalSeconds: number;
   autoAck: boolean;
+  autoDoneOnComplete: boolean;
   ackTemplate: string;
   doneTemplate: string;
   feedbackComment: boolean;
@@ -141,7 +145,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, loadDotenv = tr
 
   const pollIntervalSeconds = parsePositiveInt(env.FEISHU_AT_ME_POLL_INTERVAL_SECONDS, 30);
   const lookbackSeconds = parsePositiveInt(env.FEISHU_AT_ME_LOOKBACK_SECONDS, 600);
+  const maxCatchupSeconds = Math.max(
+    lookbackSeconds,
+    parsePositiveInt(env.FEISHU_AT_ME_MAX_CATCHUP_SECONDS, 86400),
+  );
   const scanTopChats = parsePositiveInt(env.FEISHU_AT_ME_SCAN_TOP_CHATS, 15);
+  const scanThreads = (env.FEISHU_AT_ME_SCAN_THREADS ?? 'true').trim().toLowerCase() !== 'false';
+  const scanMaxThreads = parsePositiveInt(env.FEISHU_AT_ME_SCAN_MAX_THREADS, 20);
   const redirectHost = (env.FEISHU_AT_ME_REDIRECT_HOST ?? '127.0.0.1').trim() || '127.0.0.1';
   const redirectPort = parsePositiveInt(env.FEISHU_AT_ME_REDIRECT_PORT, 8848);
   const defaultScope = 'offline_access im:message:readonly task:task:write';
@@ -154,7 +164,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, loadDotenv = tr
     myOpenId: env.FEISHU_MY_OPEN_ID?.trim() || undefined,
     pollIntervalSeconds,
     lookbackSeconds,
+    maxCatchupSeconds,
     scanTopChats,
+    scanThreads,
+    scanMaxThreads,
     redirectHost,
     redirectPort,
     scope,
@@ -168,6 +181,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, loadDotenv = tr
   const taskWatch: TaskWatchConfig = {
     pollIntervalSeconds: parsePositiveInt(env.FEISHU_TASK_WATCH_POLL_INTERVAL_SECONDS, 5),
     autoAck: (env.FEISHU_TASK_WATCH_AUTO_ACK ?? 'true').trim().toLowerCase() !== 'false',
+    autoDoneOnComplete:
+      (env.FEISHU_TASK_WATCH_AUTO_DONE_ON_COMPLETE ?? 'true').trim().toLowerCase() !== 'false',
     ackTemplate:
       env.FEISHU_TASK_WATCH_ACK_TEMPLATE?.trim() || '已收到，已加入梁鹏展的待办跟进',
     doneTemplate:

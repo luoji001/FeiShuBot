@@ -6,7 +6,11 @@ import test from 'node:test';
 import type * as lark from '@larksuiteoapi/node-sdk';
 import { loadConfig } from '../src/config.js';
 import type { StoredUserToken } from '../src/atMeTodo/oauth.js';
-import { parseCommentCommand, parseTaskOrigin } from '../src/taskWatch/parser.js';
+import {
+  formatDmWithContext,
+  parseCommentCommand,
+  parseTaskOrigin,
+} from '../src/taskWatch/parser.js';
 import { TaskWatchStore } from '../src/taskWatch/store.js';
 import { BotChatMembershipCache, pollTaskWatchOnce } from '../src/taskWatch/service.js';
 
@@ -90,10 +94,28 @@ test('parseCommentCommand supports /reply, /done, /ack and ignores normal or fee
     rawCommand: '/ack',
     text: '已收到，已加入待办',
   });
+  assert.deepEqual(parseCommentCommand('/dm 好的', templates), {
+    action: 'dm',
+    rawCommand: '/dm',
+    text: '好的',
+  });
+  assert.deepEqual(parseCommentCommand('/私聊 稍后处理', templates), {
+    action: 'dm',
+    rawCommand: '/私聊',
+    text: '稍后处理',
+  });
+  assert.equal(parseCommentCommand('/dm', templates), null);
+
+  assert.equal(
+    formatDmWithContext({ ownerName: '梁鹏展', taskSummary: '支持投研agent查看应用页面', replyText: '好的' }),
+    '【梁鹏展的待办回复】关于「支持投研agent查看应用页面」：\n好的',
+  );
 
   assert.equal(parseCommentCommand('普通备注信息', templates), null);
   assert.equal(parseCommentCommand('✅ 机器人已引用回复原群「神兽AIW-Solo」：已完成', templates), null);
+  assert.equal(parseCommentCommand('✅ 机器人已私聊发送给「苗鑫」：好的', templates), null);
   assert.equal(parseCommentCommand('⚠️ 无法回复原群：机器人不在群里', templates), null);
+  assert.equal(parseCommentCommand('⚠️ 无法私聊发送：缺少 open_id', templates), null);
 });
 
 test('TaskWatchStore persists baseline, watched tasks, and processed comments', () => {
@@ -195,7 +217,10 @@ test('pollTaskWatchOnce seeds baseline safely, auto-acks new bot-joined group ta
       task: {
         v2: {
           task: {
-            list: async () => ({ code: 0, data: { has_more: false, items: currentTasks } }),
+            list: async (payload: { params?: { completed?: boolean } }) => ({
+              code: 0,
+              data: { has_more: false, items: payload.params?.completed ? [] : currentTasks },
+            }),
           },
           comment: {
             list: async (payload: { params: { resource_id: string } }) => ({
@@ -318,6 +343,303 @@ test('pollTaskWatchOnce seeds baseline safely, auto-acks new bot-joined group ta
     assert.equal(r4.autoAckSentCount, 0);
     assert.equal(r4.commentRepliesSentCount, 0);
     assert.equal(botReplies.length, 3);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pollTaskWatchOnce auto-replies on newly completed group tasks while protecting historical completions and /done dedup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-tw-done-'));
+  try {
+    const cfg = makeTestConfig(tmpDir, {
+      FEISHU_TASK_WATCH_AUTO_DONE_ON_COMPLETE: 'true',
+    });
+    const myOpenId = 'ou_me';
+    const t0 = 1797843650_000;
+
+    // 模拟已升级的存量库（已有 baseline_time_ms，尚无 done_baseline_time_ms，且 task_already_done 已通过 /done 评论回复过）
+    const preStore = new TaskWatchStore(cfg.taskWatch.dbPath);
+    preStore.setBaselineTimeMs(t0 - 3600_000);
+    preStore.upsertTask({
+      taskGuid: 'task_already_done_cmd',
+      chatId: 'oc_bot_in',
+      chatName: '神兽部署',
+      messageId: 'om_already_done',
+      summary: '已评论 /done 的任务',
+      ackStatus: 'sent',
+    });
+    preStore.markCommentProcessed({
+      commentId: 'cmt_done_1',
+      taskGuid: 'task_already_done_cmd',
+      command: '/done',
+      status: 'sent',
+      replyText: '该事项已处理完成，请查收',
+    });
+    preStore.close();
+
+    const fakeToken: StoredUserToken = {
+      access_token: 'u-valid',
+      refresh_token: 'u-refresh',
+      token_type: 'Bearer',
+      expires_at: t0 + 3600_000,
+      open_id: myOpenId,
+      name: '梁鹏展',
+      obtained_at: new Date(t0).toISOString(),
+    };
+
+    const botReplies: Array<{ messageId: string; text: string }> = [];
+    const feedbackComments: Array<{ taskGuid: string; content: string }> = [];
+
+    let completedTasks: Array<{
+      guid: string;
+      summary: string;
+      created_at: string;
+      updated_at: string;
+      completed_at: string;
+      description: string;
+    }> = [
+      {
+        guid: 'task_hist_done',
+        summary: '历史已完成待办',
+        created_at: String(t0 - 100_000),
+        updated_at: String(t0 - 10_000),
+        completed_at: String(t0 - 10_000),
+        description: '来源：群聊 @我 · 神兽部署 (oc_bot_in)\nmessage_id：om_hist_done',
+      },
+    ];
+
+    const mockClient = {
+      im: {
+        v1: {
+          chat: {
+            list: async () => ({
+              code: 0,
+              data: { has_more: false, items: [{ chat_id: 'oc_bot_in', name: '神兽部署' }] },
+            }),
+          },
+          message: {
+            reply: async (payload: { path: { message_id: string }; data: { content: string } }) => {
+              const parsed = JSON.parse(payload.data.content) as { text: string };
+              botReplies.push({ messageId: payload.path.message_id, text: parsed.text });
+              return { code: 0, data: { message_id: `om_done_reply_${botReplies.length}` } };
+            },
+          },
+        },
+      },
+      task: {
+        v2: {
+          task: {
+            list: async (payload: { params?: { completed?: boolean } }) => ({
+              code: 0,
+              data: { has_more: false, items: payload.params?.completed ? completedTasks : [] },
+            }),
+          },
+          comment: {
+            list: async () => ({ code: 0, data: { has_more: false, items: [] } }),
+            create: async (payload: { data: { resource_id: string; content: string } }) => {
+              feedbackComments.push({
+                taskGuid: payload.data.resource_id,
+                content: payload.data.content,
+              });
+              return { code: 0, data: { comment: { id: `cmt_fb_${feedbackComments.length}` } } };
+            },
+          },
+        },
+      },
+    } as unknown as lark.Client;
+
+    const cache = new BotChatMembershipCache();
+
+    // 1. 升级后的首轮运行：初始化 done_baseline_time_ms，安全跳过历史已完成的 task_hist_done
+    const r1 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      logger: () => {},
+    });
+    assert.equal(r1.doneBaselineInitialized, true);
+    assert.equal(r1.completeRepliesSentCount, 0);
+    assert.equal(botReplies.length, 0);
+
+    // 2. 新点击完成 3 条任务：
+    //    - task_new_done_in（机器人所在群）-> 自动回复完成话术
+    //    - task_already_done_cmd（已评论 /done）-> 跳过不重复发
+    //    - task_new_done_out（机器人不在群）-> 静默跳过
+    completedTasks = [
+      ...completedTasks,
+      {
+        guid: 'task_new_done_in',
+        summary: '修复登录接口',
+        created_at: String(t0 - 30_000),
+        updated_at: String(t0 + 5_000),
+        completed_at: String(t0 + 5_000),
+        description: '来源：群聊 @我 · 神兽部署 (oc_bot_in)\nmessage_id：om_new_done_in',
+      },
+      {
+        guid: 'task_already_done_cmd',
+        summary: '已评论 /done 的任务',
+        created_at: String(t0 - 30_000),
+        updated_at: String(t0 + 6_000),
+        completed_at: String(t0 + 6_000),
+        description: '来源：群聊 @我 · 神兽部署 (oc_bot_in)\nmessage_id：om_already_done',
+      },
+      {
+        guid: 'task_new_done_out',
+        summary: '非机器人所在群任务',
+        created_at: String(t0 - 30_000),
+        updated_at: String(t0 + 7_000),
+        completed_at: String(t0 + 7_000),
+        description: '来源：群聊 @我 · 外部群 (oc_bot_out)\nmessage_id：om_new_done_out',
+      },
+    ];
+
+    const r2 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0 + 10_000,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      logger: () => {},
+    });
+    assert.equal(r2.completeRepliesSentCount, 1);
+    assert.equal(botReplies.length, 1);
+    assert.deepEqual(botReplies[0], {
+      messageId: 'om_new_done_in',
+      text: '该事项已处理完成，请查收',
+    });
+    assert.equal(feedbackComments.length, 1);
+    assert.match(feedbackComments[0].content, /完成任务自动触发/);
+
+    // 3. 下一轮轮询 -> 全部去重，不再发消息
+    const r3 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0 + 15_000,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      logger: () => {},
+    });
+    assert.equal(r3.completeRepliesSentCount, 0);
+    assert.equal(botReplies.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pollTaskWatchOnce executes /dm on p2p tasks with context and guides when /reply is used on p2p', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-tw-dm-'));
+  try {
+    const cfg = makeTestConfig(tmpDir);
+    const myOpenId = 'ou_me';
+    const t0 = 1797847500_000;
+
+    const preStore = new TaskWatchStore(cfg.taskWatch.dbPath);
+    preStore.setBaselineTimeMs(t0 - 3600_000);
+    preStore.setDoneBaselineTimeMs(t0 - 3600_000);
+    preStore.close();
+
+    const fakeToken: StoredUserToken = {
+      access_token: 'u-valid',
+      refresh_token: 'u-refresh',
+      token_type: 'Bearer',
+      expires_at: t0 + 3600_000,
+      open_id: myOpenId,
+      name: '梁鹏展',
+      obtained_at: new Date(t0).toISOString(),
+    };
+
+    const dmSent: Array<{ receiveId: string; text: string }> = [];
+    const feedbacks: string[] = [];
+
+    const mockClient = {
+      im: {
+        v1: {
+          chat: { list: async () => ({ code: 0, data: { has_more: false, items: [] } }) },
+          message: {
+            create: async (payload: { data: { receive_id: string; content: string } }) => {
+              const parsed = JSON.parse(payload.data.content) as { text: string };
+              dmSent.push({ receiveId: payload.data.receive_id, text: parsed.text });
+              return { code: 0, data: { message_id: `om_dm_${dmSent.length}` } };
+            },
+          },
+        },
+      },
+      task: {
+        v2: {
+          task: {
+            list: async (payload: { params?: { completed?: boolean } }) => ({
+              code: 0,
+              data: {
+                has_more: false,
+                items: payload.params?.completed
+                  ? []
+                  : [
+                      {
+                        guid: 'task_p2p_1',
+                        summary: '支持投研agent查看应用页面',
+                        created_at: String(t0 - 60_000),
+                        updated_at: String(t0 - 10_000),
+                        description:
+                          '来源：私聊消息 · oc_p2p_1\n发送人：苗鑫 (ou_colleague_mx)\nmessage_id：om_p2p_msg',
+                      },
+                    ],
+              },
+            }),
+          },
+          comment: {
+            list: async () => ({
+              code: 0,
+              data: {
+                has_more: false,
+                items: [
+                  { id: 'cmt_dm_other', content: '/dm 越权测试', creator: { id: 'ou_other' } },
+                  { id: 'cmt_dm_1', content: '/dm 好的', creator: { id: myOpenId } },
+                  { id: 'cmt_reply_on_p2p', content: '/reply 测试群回复', creator: { id: myOpenId } },
+                ],
+              },
+            }),
+            create: async (payload: { data: { content: string } }) => {
+              feedbacks.push(payload.data.content);
+              return { code: 0, data: { comment: { id: `cmt_fb_${feedbacks.length}` } } };
+            },
+          },
+        },
+      },
+    } as unknown as lark.Client;
+
+    const cache = new BotChatMembershipCache();
+    const r1 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      logger: () => {},
+    });
+
+    assert.equal(r1.commentRepliesSentCount, 1);
+    assert.equal(dmSent.length, 1);
+    assert.deepEqual(dmSent[0], {
+      receiveId: 'ou_colleague_mx',
+      text: '【梁鹏展的待办回复】关于「支持投研agent查看应用页面」：\n好的',
+    });
+    assert.equal(feedbacks.length, 2);
+    assert.match(feedbacks[0], /已私聊发送给「苗鑫」/);
+    assert.match(feedbacks[1], /请改用 \/dm/);
+
+    // 重复轮询不会再发第二条私聊
+    const r2 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0 + 5_000,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      logger: () => {},
+    });
+    assert.equal(r2.commentRepliesSentCount, 0);
+    assert.equal(dmSent.length, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

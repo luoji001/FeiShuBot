@@ -9,6 +9,7 @@ import {
   parseFeishuTimestampMs,
 } from '../atMeTodo/service.js';
 import {
+  formatDmWithContext,
   parseCommentCommand,
   parseTaskOrigin,
   type ParsedTaskOrigin,
@@ -26,12 +27,14 @@ export interface WatchedTaskItem {
 }
 
 export interface TaskWatchActionEvent {
-  type: 'baseline_seeded' | 'auto_ack' | 'comment_reply' | 'skipped' | 'error';
+  type: 'baseline_seeded' | 'auto_ack' | 'comment_reply' | 'dm_reply' | 'complete_reply' | 'skipped' | 'error';
   taskGuid: string;
   summary?: string;
   chatId?: string;
   chatName?: string;
   messageId?: string;
+  recipientOpenId?: string;
+  recipientName?: string;
   commentId?: string;
   command?: string;
   replyText?: string;
@@ -53,11 +56,14 @@ export interface TaskWatchPollOptions {
 export interface TaskWatchPollResult {
   dryRun: boolean;
   baselineInitialized: boolean;
+  doneBaselineInitialized: boolean;
   openTasksCount: number;
   groupTasksCount: number;
+  completedGroupTasksCount: number;
   botChatsCount: number;
   autoAckSentCount: number;
   commentRepliesSentCount: number;
+  completeRepliesSentCount: number;
   skippedCount: number;
   failedCount: number;
   actions: TaskWatchActionEvent[];
@@ -173,9 +179,10 @@ export function checkChatPolicy(
   return { allowed: true };
 }
 
-async function listMyOpenTasks(
+async function listMyTasks(
   client: lark.Client,
   accessToken: string,
+  completed: boolean,
   maxPages = 5,
 ): Promise<WatchedTaskItem[]> {
   const results: WatchedTaskItem[] = [];
@@ -186,7 +193,7 @@ async function listMyOpenTasks(
       {
         params: {
           type: 'my_tasks',
-          completed: false,
+          completed,
           page_size: 50,
           user_id_type: 'open_id',
           ...(pageToken ? { page_token: pageToken } : {}),
@@ -316,6 +323,31 @@ async function botQuoteReplyToMessage(
   return res.data?.message_id;
 }
 
+/**
+ * 以机器人身份（tenant_access_token）给指定同事（open_id）发送私聊消息。
+ */
+async function botSendDirectMessage(
+  client: lark.Client,
+  recipientOpenId: string,
+  text: string,
+): Promise<string | undefined> {
+  const res = await client.im.v1.message.create({
+    params: {
+      receive_id_type: 'open_id',
+    },
+    data: {
+      receive_id: recipientOpenId,
+      msg_type: 'text',
+      content: JSON.stringify({ text }),
+    },
+  });
+
+  if (res.code !== undefined && res.code !== 0) {
+    throw { code: res.code, msg: res.msg ?? 'im.v1.message.create failed' };
+  }
+  return res.data?.message_id;
+}
+
 async function executeTaskWatchWithToken(
   config: FeishuConfig,
   client: lark.Client,
@@ -337,28 +369,41 @@ async function executeTaskWatchWithToken(
   }
 
   await botChatCache.ensureLoaded(client, options.nowMs);
-  const openTasks = await listMyOpenTasks(client, token.access_token);
+  const openTasks = await listMyTasks(client, token.access_token, false);
   const groupTasks = openTasks.filter(
     (task) => task.origin.isGroup && Boolean(task.origin.chatId) && Boolean(task.origin.messageId),
   );
 
+  let completedGroupTasks: WatchedTaskItem[] = [];
+  if (config.taskWatch.autoDoneOnComplete) {
+    const completedTasks = await listMyTasks(client, token.access_token, true, 1);
+    completedGroupTasks = completedTasks.filter(
+      (task) => task.origin.isGroup && Boolean(task.origin.chatId) && Boolean(task.origin.messageId),
+    );
+  }
+
   const actions: TaskWatchActionEvent[] = [];
   let baselineInitialized = false;
+  let doneBaselineInitialized = false;
   let autoAckSentCount = 0;
   let commentRepliesSentCount = 0;
+  let completeRepliesSentCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
 
   let baselineTimeMs = store.getBaselineTimeMs();
 
-  // 首次启动时建立基线：将当前已存在的历史待办与历史评论全部标记跳过，防止一启动给旧消息刷屏回复
+  // 首次启动时建立基线：将当前已存在的历史待办、历史评论与历史已完成待办全部标记跳过，防止一启动给旧消息刷屏回复
   if (baselineTimeMs === null) {
     baselineInitialized = true;
     baselineTimeMs = options.nowMs;
+    if (config.taskWatch.autoDoneOnComplete) {
+      doneBaselineInitialized = true;
+    }
 
     if (options.dryRun) {
       options.log(
-        `[dry-run][初始化基线] 首次运行将把当前 ${groupTasks.length} 条存量群聊待办标记为基线（不回复历史待办，仅对启动后新待办和新评论指令生效）`,
+        `[dry-run][初始化基线] 首次运行将把当前 ${groupTasks.length} 条存量未完成待办与 ${completedGroupTasks.length} 条历史已完成待办标记为基线（不回复历史消息）`,
       );
       for (const task of groupTasks) {
         const chatId = task.origin.chatId!;
@@ -377,18 +422,24 @@ async function executeTaskWatchWithToken(
       return {
         dryRun: true,
         baselineInitialized: true,
+        doneBaselineInitialized,
         openTasksCount: openTasks.length,
         groupTasksCount: groupTasks.length,
+        completedGroupTasksCount: completedGroupTasks.length,
         botChatsCount: botChatCache.size(),
         autoAckSentCount: 0,
         commentRepliesSentCount: 0,
-        skippedCount: groupTasks.length,
+        completeRepliesSentCount: 0,
+        skippedCount: groupTasks.length + completedGroupTasks.length,
         failedCount: 0,
         actions,
       };
     }
 
     store.setBaselineTimeMs(baselineTimeMs);
+    if (config.taskWatch.autoDoneOnComplete) {
+      store.setDoneBaselineTimeMs(options.nowMs);
+    }
     for (const task of groupTasks) {
       const chatId = task.origin.chatId!;
       const chatName = task.origin.chatName ?? botChatCache.getChatName(chatId);
@@ -423,40 +474,76 @@ async function executeTaskWatchWithToken(
         messageId: task.origin.messageId,
       });
     }
+    for (const task of completedGroupTasks) {
+      const chatId = task.origin.chatId!;
+      const chatName = task.origin.chatName ?? botChatCache.getChatName(chatId);
+      store.upsertTask({
+        taskGuid: task.guid,
+        chatId,
+        chatName,
+        messageId: task.origin.messageId,
+        summary: task.summary,
+        taskCreatedAtMs: task.createdAtMs,
+        ackStatus: 'baseline_existing',
+        doneStatus: 'baseline_existing',
+      });
+      actions.push({
+        type: 'baseline_seeded',
+        taskGuid: task.guid,
+        summary: task.summary,
+        chatId,
+        chatName,
+        messageId: task.origin.messageId,
+        reason: 'existing_completed_task',
+      });
+    }
     options.log(
-      `[task-watch] 初始化基线完成：已跳过 ${groupTasks.length} 条存量群聊待办（仅对后续新建待办及新评论指令生效），当前机器人已加入 ${botChatCache.size()} 个群`,
+      `[task-watch] 初始化基线完成：已跳过 ${groupTasks.length} 条存量未完成待办、${completedGroupTasks.length} 条历史已完成待办，当前机器人已加入 ${botChatCache.size()} 个群`,
     );
     return {
       dryRun: false,
       baselineInitialized: true,
+      doneBaselineInitialized,
       openTasksCount: openTasks.length,
       groupTasksCount: groupTasks.length,
+      completedGroupTasksCount: completedGroupTasks.length,
       botChatsCount: botChatCache.size(),
       autoAckSentCount: 0,
       commentRepliesSentCount: 0,
-      skippedCount: groupTasks.length,
+      completeRepliesSentCount: 0,
+      skippedCount: groupTasks.length + completedGroupTasks.length,
       failedCount: 0,
       actions,
     };
   }
 
-  // 按更新时间倒序检查评论，限制单轮最多检查最近 N 条活跃群聊待办
+  // 按更新时间倒序检查：
+  // - 触发器 1（新待办自动收到回执）：仅针对群聊来源待办
+  // - 触发器 2（评论区指令）：覆盖群聊来源待办（/reply /done /ack /dm）及带发送人 open_id 的私聊来源待办（/dm）
   const sortedGroupTasks = [...groupTasks].sort(
     (a, b) => (b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0),
   );
+  const commentEligibleTasks = openTasks
+    .filter(
+      (task) =>
+        (task.origin.isGroup && Boolean(task.origin.chatId) && Boolean(task.origin.messageId)) ||
+        Boolean(task.origin.senderId),
+    )
+    .sort(
+      (a, b) => (b.updatedAtMs ?? b.createdAtMs ?? 0) - (a.updatedAtMs ?? a.createdAtMs ?? 0),
+    );
   const templates = {
     ackTemplate: config.taskWatch.ackTemplate,
     doneTemplate: config.taskWatch.doneTemplate,
   };
 
-  for (let i = 0; i < sortedGroupTasks.length; i += 1) {
-    const task = sortedGroupTasks[i];
+  for (const task of sortedGroupTasks) {
     const chatId = task.origin.chatId!;
     const messageId = task.origin.messageId!;
     const chatName = task.origin.chatName ?? botChatCache.getChatName(chatId);
     const existingTask = store.getTask(task.guid);
 
-    // ===== 触发器 1：监听到新待办时自动发收到回执 =====
+    // ===== 触发器 1：监听到新待办时自动发收到回执（仅群聊） =====
     if (!existingTask) {
       const isHistorical =
         task.createdAtMs !== undefined && task.createdAtMs < baselineTimeMs;
@@ -620,11 +707,14 @@ async function executeTaskWatchWithToken(
         }
       }
     }
+  }
 
-    // ===== 触发器 2：待办评论区指令（/reply、/done、/ack） =====
-    if (i >= options.maxCommentCheckTasks) {
-      continue;
-    }
+  // ===== 触发器 2：待办评论区指令（/reply、/done、/ack、/dm） =====
+  const tasksToCheckComments = commentEligibleTasks.slice(0, options.maxCommentCheckTasks);
+  for (const task of tasksToCheckComments) {
+    const chatId = task.origin.chatId;
+    const messageId = task.origin.messageId;
+    const chatName = task.origin.chatName ?? (chatId ? botChatCache.getChatName(chatId) : undefined);
 
     let comments: TaskCommentItem[];
     try {
@@ -668,6 +758,166 @@ async function executeTaskWatchWithToken(
             command: 'none',
             status: 'skipped_non_command',
           });
+        }
+        continue;
+      }
+
+      // --- 分支 2A：/dm 或 /私聊 -> 机器人单独私聊原发送人（附来源上下文） ---
+      if (parsedCmd.action === 'dm') {
+        const recipientOpenId = task.origin.senderId;
+        const recipientName = task.origin.senderName;
+
+        if (!recipientOpenId || recipientOpenId === myOpenId) {
+          skippedCount += 1;
+          const reason = !recipientOpenId ? 'missing_sender_open_id' : 'cannot_dm_self';
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            reason,
+          });
+          if (!options.dryRun) {
+            store.markCommentProcessed({
+              commentId: comment.id,
+              taskGuid: task.guid,
+              command: parsedCmd.rawCommand,
+              status: 'skipped_filtered',
+              replyText: parsedCmd.text,
+            });
+            if (config.taskWatch.feedbackComment) {
+              const note = !recipientOpenId
+                ? '⚠️ 无法私聊发送：待办描述中未找到原发送人的 open_id。'
+                : '⚠️ 无法私聊发送：原发送人为本人，已跳过。';
+              try {
+                await postTaskFeedbackComment(client, token.access_token, task.guid, note);
+              } catch {
+                // Best-effort feedback comment.
+              }
+            }
+          }
+          continue;
+        }
+
+        const formattedDmText = formatDmWithContext({
+          ownerName: token.name,
+          taskSummary: task.summary,
+          replyText: parsedCmd.text,
+        });
+
+        if (options.dryRun) {
+          options.log(
+            `[dry-run][拟执行私聊指令] 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | 内容="${formattedDmText.replace(/\n/g, ' ')}"`,
+          );
+          actions.push({
+            type: 'dm_reply',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            replyText: formattedDmText,
+          });
+          continue;
+        }
+
+        try {
+          const dmMsgId = await botSendDirectMessage(client, recipientOpenId, formattedDmText);
+          store.markCommentProcessed({
+            commentId: comment.id,
+            taskGuid: task.guid,
+            command: parsedCmd.rawCommand,
+            status: 'sent',
+            replyMessageId: dmMsgId,
+            replyText: formattedDmText,
+          });
+          commentRepliesSentCount += 1;
+          actions.push({
+            type: 'dm_reply',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            replyText: formattedDmText,
+            replyMessageId: dmMsgId,
+          });
+          options.log(
+            `✅ 已按指令私聊发送 | 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | msg_id=${dmMsgId ?? 'unknown'} | 内容="${formattedDmText.replace(/\n/g, ' ')}"`,
+          );
+          if (config.taskWatch.feedbackComment) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                `✅ 机器人已私聊发送给「${recipientName ?? recipientOpenId}」：\n${formattedDmText}`,
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
+        } catch (err) {
+          failedCount += 1;
+          const errText = formatFeishuApiError(err);
+          store.markCommentProcessed({
+            commentId: comment.id,
+            taskGuid: task.guid,
+            command: parsedCmd.rawCommand,
+            status: 'failed',
+            replyText: formattedDmText,
+          });
+          actions.push({
+            type: 'error',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            reason: errText,
+          });
+          options.log(
+            `❌ 指令私聊发送失败 | 收件人=${recipientName ?? recipientOpenId} | 待办="${task.summary}" | comment_id=${comment.id} | ${errText}`,
+          );
+        }
+        continue;
+      }
+
+      // --- 分支 2B：/reply、/done、/ack -> 群聊引用回复 ---
+      if (!task.origin.isGroup || !chatId || !messageId) {
+        skippedCount += 1;
+        actions.push({
+          type: 'skipped',
+          taskGuid: task.guid,
+          summary: task.summary,
+          commentId: comment.id,
+          command: parsedCmd.rawCommand,
+          reason: 'not_a_group_task',
+        });
+        if (!options.dryRun) {
+          store.markCommentProcessed({
+            commentId: comment.id,
+            taskGuid: task.guid,
+            command: parsedCmd.rawCommand,
+            status: 'skipped_filtered',
+            replyText: parsedCmd.text,
+          });
+          if (config.taskWatch.feedbackComment) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                '⚠️ 无法回复原群：该待办来自私聊消息，机器人无法进入私人单聊；如需让机器人单独私聊对方，请改用 /dm 回复内容。',
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
         }
         continue;
       }
@@ -805,14 +1055,224 @@ async function executeTaskWatchWithToken(
     }
   }
 
+  // ===== 触发器 3：在飞书里点击「完成任务」时自动引用回复原群 =====
+  if (config.taskWatch.autoDoneOnComplete) {
+    const doneBaselineTimeMs = store.getDoneBaselineTimeMs();
+    if (doneBaselineTimeMs === null) {
+      doneBaselineInitialized = true;
+      if (options.dryRun) {
+        options.log(
+          `[dry-run][完成基线初始化] 将跳过当前 ${completedGroupTasks.length} 条历史已完成群聊待办（仅对后续新点击「完成任务」生效）`,
+        );
+        skippedCount += completedGroupTasks.length;
+      } else {
+        store.setDoneBaselineTimeMs(options.nowMs);
+        for (const task of completedGroupTasks) {
+          const chatId = task.origin.chatId!;
+          const chatName = task.origin.chatName ?? botChatCache.getChatName(chatId);
+          store.upsertTask({
+            taskGuid: task.guid,
+            chatId,
+            chatName,
+            messageId: task.origin.messageId,
+            summary: task.summary,
+            taskCreatedAtMs: task.createdAtMs,
+            doneStatus: 'baseline_existing',
+          });
+        }
+        skippedCount += completedGroupTasks.length;
+        options.log(
+          `[task-watch] 完成任务自动回复基线已初始化：已跳过 ${completedGroupTasks.length} 条历史已完成待办（仅对后续新点击「完成任务」生效）`,
+        );
+      }
+    } else {
+      for (const task of completedGroupTasks) {
+        const existingTask = store.getTask(task.guid);
+        if (existingTask?.doneStatus) {
+          continue;
+        }
+        const chatId = task.origin.chatId!;
+        const messageId = task.origin.messageId!;
+        const chatName = task.origin.chatName ?? botChatCache.getChatName(chatId);
+
+        const isHistoricalDone =
+          task.completedAtMs === undefined || task.completedAtMs < doneBaselineTimeMs;
+        if (isHistoricalDone) {
+          skippedCount += 1;
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            reason: 'completed_before_done_baseline',
+          });
+          if (!options.dryRun) {
+            store.upsertTask({
+              taskGuid: task.guid,
+              chatId,
+              chatName,
+              messageId,
+              summary: task.summary,
+              taskCreatedAtMs: task.createdAtMs,
+              doneStatus: 'skipped_historical',
+            });
+          }
+          continue;
+        }
+
+        // 若该待办已通过评论指令 /done 回复过完成话术，避免勾选完成时重复发第二条
+        if (store.hasSentDoneComment(task.guid, templates.doneTemplate)) {
+          skippedCount += 1;
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            reason: 'already_replied_done_via_comment',
+          });
+          if (!options.dryRun) {
+            store.upsertTask({
+              taskGuid: task.guid,
+              chatId,
+              chatName,
+              messageId,
+              summary: task.summary,
+              taskCreatedAtMs: task.createdAtMs,
+              doneStatus: 'skipped_already_replied_done',
+            });
+          }
+          continue;
+        }
+
+        const policy = checkChatPolicy(config, chatId);
+        const botInChat = policy.allowed
+          ? await botChatCache.hasChat(client, chatId, options.nowMs)
+          : false;
+
+        if (!policy.allowed || !botInChat) {
+          skippedCount += 1;
+          const reason = !policy.allowed ? (policy.reason ?? 'filtered') : 'bot_not_in_chat';
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            reason,
+          });
+          if (!options.dryRun) {
+            store.upsertTask({
+              taskGuid: task.guid,
+              chatId,
+              chatName,
+              messageId,
+              summary: task.summary,
+              taskCreatedAtMs: task.createdAtMs,
+              doneStatus: !policy.allowed ? 'skipped_filtered' : 'skipped_bot_not_in_chat',
+            });
+          }
+          continue;
+        }
+
+        if (options.dryRun) {
+          options.log(
+            `[dry-run][拟发送完成回复] 群=${chatName ?? chatId} | 待办="${task.summary}" | 引用=${messageId} | 内容="${templates.doneTemplate}"`,
+          );
+          actions.push({
+            type: 'complete_reply',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            replyText: templates.doneTemplate,
+          });
+          continue;
+        }
+
+        try {
+          const replyMsgId = await botQuoteReplyToMessage(client, messageId, templates.doneTemplate);
+          store.upsertTask({
+            taskGuid: task.guid,
+            chatId,
+            chatName,
+            messageId,
+            summary: task.summary,
+            taskCreatedAtMs: task.createdAtMs,
+            doneStatus: 'sent',
+            doneReplyMessageId: replyMsgId,
+          });
+          completeRepliesSentCount += 1;
+          actions.push({
+            type: 'complete_reply',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            replyText: templates.doneTemplate,
+            replyMessageId: replyMsgId,
+          });
+          options.log(
+            `✅ 任务完成已自动引用回复原群 | 群=${chatName ?? chatId} | 待办="${task.summary}" | 引用=${messageId} | reply_id=${replyMsgId ?? 'unknown'} | 内容="${templates.doneTemplate}"`,
+          );
+          if (config.taskWatch.feedbackComment) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                `✅ 机器人已引用回复原群「${chatName ?? chatId}」（完成任务自动触发）：${templates.doneTemplate}`,
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
+        } catch (err) {
+          failedCount += 1;
+          const errText = formatFeishuApiError(err);
+          store.upsertTask({
+            taskGuid: task.guid,
+            chatId,
+            chatName,
+            messageId,
+            summary: task.summary,
+            taskCreatedAtMs: task.createdAtMs,
+            doneStatus: 'failed',
+          });
+          actions.push({
+            type: 'error',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            reason: errText,
+          });
+          options.log(
+            `❌ 完成任务自动回复原群失败 | 群=${chatName ?? chatId} | 待办="${task.summary}" | message_id=${messageId} | ${errText}`,
+          );
+        }
+      }
+    }
+  }
+
   return {
     dryRun: options.dryRun,
     baselineInitialized,
+    doneBaselineInitialized,
     openTasksCount: openTasks.length,
     groupTasksCount: groupTasks.length,
+    completedGroupTasksCount: completedGroupTasks.length,
     botChatsCount: botChatCache.size(),
     autoAckSentCount,
     commentRepliesSentCount,
+    completeRepliesSentCount,
     skippedCount,
     failedCount,
     actions,
@@ -885,7 +1345,7 @@ export async function runTaskWatchDaemon(
   let timer: NodeJS.Timeout | undefined;
 
   log(
-    `[task-watch] 启动待办监听与原群自动回复服务：interval=${pollIntervalSec}s, autoAck=${config.taskWatch.autoAck}, allowedChats=${config.taskWatch.allowedChatIds.length || 'ALL_BOT_CHATS'}, dryRun=${dryRun}, db=${store.dbPath}, log=${config.taskWatch.logPath}`,
+    `[task-watch] 启动待办监听与原群自动回复服务：interval=${pollIntervalSec}s, autoAck=${config.taskWatch.autoAck}, autoDoneOnComplete=${config.taskWatch.autoDoneOnComplete}, allowedChats=${config.taskWatch.allowedChatIds.length || 'ALL_BOT_CHATS'}, dryRun=${dryRun}, db=${store.dbPath}, log=${config.taskWatch.logPath}`,
   );
 
   const runCycle = async () => {
@@ -902,11 +1362,12 @@ export async function runTaskWatchDaemon(
       if (
         result.autoAckSentCount > 0 ||
         result.commentRepliesSentCount > 0 ||
+        result.completeRepliesSentCount > 0 ||
         result.failedCount > 0 ||
         dryRun
       ) {
         log(
-          `[task-watch] 本轮完成：未完成待办=${result.openTasksCount}, 群聊待办=${result.groupTasksCount}, 机器人所在群=${result.botChatsCount}, 自动回执=${result.autoAckSentCount}, 指令回复=${result.commentRepliesSentCount}, 失败=${result.failedCount}`,
+          `[task-watch] 本轮完成：未完成待办=${result.openTasksCount}, 群聊待办=${result.groupTasksCount}, 机器人所在群=${result.botChatsCount}, 自动回执=${result.autoAckSentCount}, 指令回复=${result.commentRepliesSentCount}, 完成回复=${result.completeRepliesSentCount}, 失败=${result.failedCount}`,
         );
       }
     } catch (err) {
