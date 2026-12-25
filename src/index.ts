@@ -16,13 +16,32 @@ export {
 export {
   FEEDBACK_COMMENT_PREFIXES,
   formatDmWithContext,
+  hasInlineImagePlaceholder,
   parseCommentCommand,
   parseTaskOrigin,
+  stripInlineImagePlaceholders,
   type CommentCommandAction,
   type ParsedCommentCommand,
   type ParsedTaskOrigin,
   type ReplyTemplates,
 } from './taskWatch/parser.js';
+
+export {
+  MAX_FEISHU_IM_IMAGE_BYTES,
+  SUPPORTED_IMAGE_EXTENSIONS,
+  buildOutboundMessagePayload,
+  downloadAttachmentBuffer,
+  isSupportedImageAttachment,
+  isSupportedImageFileName,
+  listTaskImageAttachments,
+  uploadImageToFeishuIm,
+  uploadTaskImagesForReply,
+  type AttachmentDownloader,
+  type ImImageUploader,
+  type OutboundMessagePayload,
+  type TaskAttachmentItem,
+  type UploadedTaskImage,
+} from './taskWatch/media.js';
 
 export {
   TaskWatchStore,

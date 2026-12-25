@@ -12,8 +12,19 @@ import {
   formatDmWithContext,
   parseCommentCommand,
   parseTaskOrigin,
+  stripInlineImagePlaceholders,
   type ParsedTaskOrigin,
 } from './parser.js';
+import {
+  buildOutboundMessagePayload,
+  listTaskImageAttachments,
+  uploadTaskImagesForReply,
+  type AttachmentDownloader,
+  type ImImageUploader,
+  type OutboundMessagePayload,
+  type TaskAttachmentItem,
+  type UploadedTaskImage,
+} from './media.js';
 import { TaskWatchStore } from './store.js';
 
 export interface WatchedTaskItem {
@@ -39,6 +50,7 @@ export interface TaskWatchActionEvent {
   command?: string;
   replyText?: string;
   replyMessageId?: string;
+  imageCount?: number;
   reason?: string;
 }
 
@@ -51,6 +63,8 @@ export interface TaskWatchPollOptions {
   botChatCache?: BotChatMembershipCache;
   logger?: (line: string) => void;
   maxCommentCheckTasks?: number;
+  downloadAttachment?: AttachmentDownloader;
+  uploadImage?: ImImageUploader;
 }
 
 export interface TaskWatchPollResult {
@@ -302,18 +316,23 @@ async function postTaskFeedbackComment(
 }
 
 /**
- * 以机器人身份（tenant_access_token）在原群引用回复原消息。
+ * 以机器人身份（tenant_access_token）在原群引用回复原消息（支持 text / image / post）。
  */
 async function botQuoteReplyToMessage(
   client: lark.Client,
   messageId: string,
-  text: string,
+  payloadOrText: string | OutboundMessagePayload,
 ): Promise<string | undefined> {
+  const payload =
+    typeof payloadOrText === 'string'
+      ? buildOutboundMessagePayload(payloadOrText, [])
+      : payloadOrText;
+
   const res = await client.im.v1.message.reply({
     path: { message_id: messageId },
     data: {
-      msg_type: 'text',
-      content: JSON.stringify({ text }),
+      msg_type: payload.msgType,
+      content: payload.content,
     },
   });
 
@@ -324,21 +343,26 @@ async function botQuoteReplyToMessage(
 }
 
 /**
- * 以机器人身份（tenant_access_token）给指定同事（open_id）发送私聊消息。
+ * 以机器人身份（tenant_access_token）给指定同事（open_id）发送私聊消息（支持 text / image / post）。
  */
 async function botSendDirectMessage(
   client: lark.Client,
   recipientOpenId: string,
-  text: string,
+  payloadOrText: string | OutboundMessagePayload,
 ): Promise<string | undefined> {
+  const payload =
+    typeof payloadOrText === 'string'
+      ? buildOutboundMessagePayload(payloadOrText, [])
+      : payloadOrText;
+
   const res = await client.im.v1.message.create({
     params: {
       receive_id_type: 'open_id',
     },
     data: {
       receive_id: recipientOpenId,
-      msg_type: 'text',
-      content: JSON.stringify({ text }),
+      msg_type: payload.msgType,
+      content: payload.content,
     },
   });
 
@@ -359,6 +383,8 @@ async function executeTaskWatchWithToken(
     nowMs: number;
     log: (line: string) => void;
     maxCommentCheckTasks: number;
+    downloadAttachment?: AttachmentDownloader;
+    uploadImage?: ImImageUploader;
   },
 ): Promise<TaskWatchPollResult> {
   const myOpenId = config.atMeTodo.myOpenId ?? token.open_id;
@@ -731,6 +757,33 @@ async function executeTaskWatchWithToken(
       continue;
     }
 
+    let cachedTaskImageAttachments: TaskAttachmentItem[] | undefined;
+    let taskImageFetchError: unknown;
+    const getUnsentTaskImages = async (strict: boolean): Promise<TaskAttachmentItem[]> => {
+      if (cachedTaskImageAttachments === undefined && taskImageFetchError === undefined) {
+        try {
+          cachedTaskImageAttachments = await listTaskImageAttachments(
+            client,
+            token.access_token,
+            task.guid,
+          );
+        } catch (err) {
+          if (isTokenExpiredError(err)) {
+            throw err;
+          }
+          taskImageFetchError = err;
+          cachedTaskImageAttachments = [];
+          options.log(
+            `⚠️ 拉取待办图片附件失败 task=${task.guid}: ${formatFeishuApiError(err)}`,
+          );
+        }
+      }
+      if (strict && taskImageFetchError !== undefined) {
+        throw taskImageFetchError;
+      }
+      return (cachedTaskImageAttachments ?? []).filter((att) => !store.hasSentAttachment(att.guid));
+    };
+
     for (const comment of comments) {
       if (store.hasProcessedComment(comment.id)) {
         continue;
@@ -762,7 +815,7 @@ async function executeTaskWatchWithToken(
         continue;
       }
 
-      // --- 分支 2A：/dm 或 /私聊 -> 机器人单独私聊原发送人（附来源上下文） ---
+      // --- 分支 2A：/dm 或 /私聊 -> 机器人单独私聊原发送人（附来源上下文与待办图片附件） ---
       if (parsedCmd.action === 'dm') {
         const recipientOpenId = task.origin.senderId;
         const recipientName = task.origin.senderName;
@@ -800,15 +853,141 @@ async function executeTaskWatchWithToken(
           continue;
         }
 
+        let unsentImages: TaskAttachmentItem[] = [];
+        try {
+          unsentImages = await getUnsentTaskImages(parsedCmd.containsInlineImagePlaceholder);
+        } catch (err) {
+          failedCount += 1;
+          const errText = formatFeishuApiError(err);
+          if (!options.dryRun) {
+            store.markCommentProcessed({
+              commentId: comment.id,
+              taskGuid: task.guid,
+              command: parsedCmd.rawCommand,
+              status: 'failed',
+              replyText: parsedCmd.text,
+            });
+            if (config.taskWatch.feedbackComment) {
+              try {
+                await postTaskFeedbackComment(
+                  client,
+                  token.access_token,
+                  task.guid,
+                  `⚠️ 未发送私聊：读取待办附件失败（${errText}），为避免发送 "[Image]" 占位符已拦截。`,
+                );
+              } catch {
+                // Best-effort feedback comment.
+              }
+            }
+          }
+          actions.push({
+            type: 'error',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            reason: errText,
+          });
+          continue;
+        }
+
+        if (!parsedCmd.hasExplicitText && unsentImages.length === 0) {
+          skippedCount += 1;
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            reason: 'empty_dm_command',
+          });
+          if (!options.dryRun) {
+            store.markCommentProcessed({
+              commentId: comment.id,
+              taskGuid: task.guid,
+              command: parsedCmd.rawCommand,
+              status: 'skipped_non_command',
+            });
+            if (config.taskWatch.feedbackComment) {
+              try {
+                await postTaskFeedbackComment(
+                  client,
+                  token.access_token,
+                  task.guid,
+                  '⚠️ 未发送私聊：/dm 未填写回复文字，且本待办没有尚未发送的图片附件。请补充文字或先将图片上传到待办上方「附件」区后重试。',
+                );
+              } catch {
+                // Best-effort feedback comment.
+              }
+            }
+          }
+          continue;
+        }
+
+        if (parsedCmd.containsInlineImagePlaceholder && unsentImages.length === 0) {
+          skippedCount += 1;
+          actions.push({
+            type: 'skipped',
+            taskGuid: task.guid,
+            summary: task.summary,
+            recipientOpenId,
+            recipientName,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            replyText: parsedCmd.text,
+            reason: 'inline_image_without_attachment',
+          });
+          if (options.dryRun) {
+            options.log(
+              `[dry-run][拦截评论贴图] 收件人=${recipientName ?? recipientOpenId} | 待办="${task.summary}" | 评论包含 [Image] 占位符且无待办图片附件`,
+            );
+          } else {
+            store.markCommentProcessed({
+              commentId: comment.id,
+              taskGuid: task.guid,
+              command: parsedCmd.rawCommand,
+              status: 'skipped_inline_image',
+              replyText: parsedCmd.text,
+            });
+            options.log(
+              `⚠️ 已拦截含评论贴图占位符的私聊指令（未发给对方）| 收件人=${recipientName ?? recipientOpenId} | 待办="${task.summary}" | comment_id=${comment.id}`,
+            );
+            if (config.taskWatch.feedbackComment) {
+              try {
+                await postTaskFeedbackComment(
+                  client,
+                  token.access_token,
+                  task.guid,
+                  '⚠️ 未发送私聊：检测到评论中直接粘贴了图片（飞书评论 API 仅返回字面 "[Image]"，无法读取图片本体）。请把图片上传到本待办上方的「附件」区，再重新评论 /dm 你的文字（或直接 /dm 仅发图）即可图文一并私聊对方。',
+                );
+              } catch {
+                // Best-effort feedback comment.
+              }
+            }
+          }
+          continue;
+        }
+
+        const cleanDmReplyText = parsedCmd.containsInlineImagePlaceholder
+          ? stripInlineImagePlaceholders(parsedCmd.text)
+          : parsedCmd.text;
         const formattedDmText = formatDmWithContext({
           ownerName: token.name,
           taskSummary: task.summary,
-          replyText: parsedCmd.text,
+          replyText: cleanDmReplyText,
         });
 
         if (options.dryRun) {
+          const imgSuffix =
+            unsentImages.length > 0
+              ? ` | 图片=${unsentImages.length}张 (${unsentImages.map((a) => a.name).join(', ')})`
+              : '';
           options.log(
-            `[dry-run][拟执行私聊指令] 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | 内容="${formattedDmText.replace(/\n/g, ' ')}"`,
+            `[dry-run][拟执行私聊指令] 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | 内容="${formattedDmText.replace(/\n/g, ' ')}"${imgSuffix}`,
           );
           actions.push({
             type: 'dm_reply',
@@ -819,12 +998,36 @@ async function executeTaskWatchWithToken(
             commentId: comment.id,
             command: parsedCmd.rawCommand,
             replyText: formattedDmText,
+            imageCount: unsentImages.length,
           });
           continue;
         }
 
         try {
-          const dmMsgId = await botSendDirectMessage(client, recipientOpenId, formattedDmText);
+          let uploadedImages: UploadedTaskImage[] = [];
+          if (unsentImages.length > 0) {
+            uploadedImages = await uploadTaskImagesForReply({
+              client,
+              accessToken: token.access_token,
+              attachments: unsentImages,
+              downloadAttachment: options.downloadAttachment,
+              uploadImage: options.uploadImage,
+            });
+          }
+          const dmPayload = buildOutboundMessagePayload(
+            formattedDmText,
+            uploadedImages.map((item) => item.imageKey),
+          );
+          const dmMsgId = await botSendDirectMessage(client, recipientOpenId, dmPayload);
+          for (const item of uploadedImages) {
+            store.markAttachmentSent({
+              attachmentGuid: item.attachment.guid,
+              taskGuid: task.guid,
+              commentId: comment.id,
+              fileName: item.attachment.name,
+              imageKey: item.imageKey,
+            });
+          }
           store.markCommentProcessed({
             commentId: comment.id,
             taskGuid: task.guid,
@@ -844,17 +1047,21 @@ async function executeTaskWatchWithToken(
             command: parsedCmd.rawCommand,
             replyText: formattedDmText,
             replyMessageId: dmMsgId,
+            imageCount: uploadedImages.length,
           });
+          const imgLogPart = uploadedImages.length > 0 ? ` | 图片=${uploadedImages.length}张` : '';
           options.log(
-            `✅ 已按指令私聊发送 | 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | msg_id=${dmMsgId ?? 'unknown'} | 内容="${formattedDmText.replace(/\n/g, ' ')}"`,
+            `✅ 已按指令私聊发送 | 收件人=${recipientName ?? recipientOpenId} (${recipientOpenId}) | 待办="${task.summary}" | msg_id=${dmMsgId ?? 'unknown'}${imgLogPart} | 内容="${formattedDmText.replace(/\n/g, ' ')}"`,
           );
           if (config.taskWatch.feedbackComment) {
+            const imgFeedbackPart =
+              uploadedImages.length > 0 ? `（含 ${uploadedImages.length} 张图片）` : '';
             try {
               await postTaskFeedbackComment(
                 client,
                 token.access_token,
                 task.guid,
-                `✅ 机器人已私聊发送给「${recipientName ?? recipientOpenId}」：\n${formattedDmText}`,
+                `✅ 机器人已私聊发送给「${recipientName ?? recipientOpenId}」${imgFeedbackPart}：\n${formattedDmText}`,
               );
             } catch {
               // Best-effort feedback comment.
@@ -883,11 +1090,23 @@ async function executeTaskWatchWithToken(
           options.log(
             `❌ 指令私聊发送失败 | 收件人=${recipientName ?? recipientOpenId} | 待办="${task.summary}" | comment_id=${comment.id} | ${errText}`,
           );
+          if (config.taskWatch.feedbackComment && unsentImages.length > 0) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                `⚠️ 未发送私聊：待办图片附件上传或私聊发送失败（${errText}）。`,
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
         }
         continue;
       }
 
-      // --- 分支 2B：/reply、/done、/ack -> 群聊引用回复 ---
+      // --- 分支 2B：/reply、/reply-img、/done、/ack -> 群聊引用回复（支持待办图片附件） ---
       if (!task.origin.isGroup || !chatId || !messageId) {
         skippedCount += 1;
         actions.push({
@@ -971,9 +1190,159 @@ async function executeTaskWatchWithToken(
         continue;
       }
 
+      const shouldAttachImages = parsedCmd.action !== 'ack';
+      let effectiveUnsentImages: TaskAttachmentItem[] = [];
+      if (shouldAttachImages) {
+        try {
+          effectiveUnsentImages = await getUnsentTaskImages(
+            Boolean(parsedCmd.requireImageAttachment || parsedCmd.containsInlineImagePlaceholder),
+          );
+        } catch (err) {
+          failedCount += 1;
+          const errText = formatFeishuApiError(err);
+          if (!options.dryRun) {
+            store.markCommentProcessed({
+              commentId: comment.id,
+              taskGuid: task.guid,
+              command: parsedCmd.rawCommand,
+              status: 'failed',
+              replyText: parsedCmd.text,
+            });
+            if (config.taskWatch.feedbackComment) {
+              try {
+                await postTaskFeedbackComment(
+                  client,
+                  token.access_token,
+                  task.guid,
+                  `⚠️ 未发送原群：读取待办附件失败（${errText}），为避免发送异常占位符已拦截。`,
+                );
+              } catch {
+                // Best-effort feedback comment.
+              }
+            }
+          }
+          actions.push({
+            type: 'error',
+            taskGuid: task.guid,
+            summary: task.summary,
+            chatId,
+            chatName,
+            messageId,
+            commentId: comment.id,
+            command: parsedCmd.rawCommand,
+            reason: errText,
+          });
+          continue;
+        }
+      }
+
+      if (parsedCmd.containsInlineImagePlaceholder && effectiveUnsentImages.length === 0) {
+        skippedCount += 1;
+        actions.push({
+          type: 'skipped',
+          taskGuid: task.guid,
+          summary: task.summary,
+          chatId,
+          chatName,
+          messageId,
+          commentId: comment.id,
+          command: parsedCmd.rawCommand,
+          replyText: parsedCmd.text,
+          reason: 'inline_image_without_attachment',
+        });
+        if (options.dryRun) {
+          options.log(
+            `[dry-run][拦截评论贴图] 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 评论含 [Image] 占位符且无待办图片附件`,
+          );
+        } else {
+          store.markCommentProcessed({
+            commentId: comment.id,
+            taskGuid: task.guid,
+            command: parsedCmd.rawCommand,
+            status: 'skipped_inline_image',
+            replyText: parsedCmd.text,
+          });
+          options.log(
+            `⚠️ 已拦截含评论贴图占位符的群回复指令（未发送到原群）| 群=${chatName ?? chatId} | 待办="${task.summary}" | comment_id=${comment.id}`,
+          );
+          if (config.taskWatch.feedbackComment) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                '⚠️ 未发送原群：检测到评论中直接粘贴了图片（飞书评论 API 仅返回字面 "[Image]"，无法读取图片本体）。请把图片上传到本待办上方的「附件」区，再重新评论 /reply 你的文字（或直接 /reply 仅发图）即可图文一并引用回复原群。',
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
+        }
+        continue;
+      }
+
+      if (parsedCmd.requireImageAttachment && effectiveUnsentImages.length === 0) {
+        skippedCount += 1;
+        actions.push({
+          type: 'skipped',
+          taskGuid: task.guid,
+          summary: task.summary,
+          chatId,
+          chatName,
+          messageId,
+          commentId: comment.id,
+          command: parsedCmd.rawCommand,
+          replyText: parsedCmd.text,
+          reason: 'missing_image_attachment',
+        });
+        if (options.dryRun) {
+          options.log(
+            `[dry-run][拦截缺图指令] 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 未检测到尚未发送的待办图片附件`,
+          );
+        } else {
+          store.markCommentProcessed({
+            commentId: comment.id,
+            taskGuid: task.guid,
+            command: parsedCmd.rawCommand,
+            status: 'skipped_inline_image',
+            replyText: parsedCmd.text,
+          });
+          options.log(
+            `⚠️ 已拦截 ${parsedCmd.rawCommand}（无未发送图片附件）| 群=${chatName ?? chatId} | 待办="${task.summary}" | comment_id=${comment.id}`,
+          );
+          if (config.taskWatch.feedbackComment) {
+            try {
+              await postTaskFeedbackComment(
+                client,
+                token.access_token,
+                task.guid,
+                `⚠️ 未发送原群：使用 ${parsedCmd.rawCommand} 需要先将图片上传到本待办上方的「附件」区（当前没有尚未发送的图片附件，支持 jpg/png/webp/gif 等且 ≤10MB）。上传后请重发指令。`,
+              );
+            } catch {
+              // Best-effort feedback comment.
+            }
+          }
+        }
+        continue;
+      }
+
+      const isBareReplyWithImages =
+        !parsedCmd.hasExplicitText &&
+        effectiveUnsentImages.length > 0 &&
+        /^\/(reply|回复|reply-img|回复图)$/i.test(parsedCmd.rawCommand);
+      const finalReplyText = isBareReplyWithImages
+        ? ''
+        : parsedCmd.containsInlineImagePlaceholder
+          ? stripInlineImagePlaceholders(parsedCmd.text)
+          : parsedCmd.text;
+
       if (options.dryRun) {
+        const imgSuffix =
+          effectiveUnsentImages.length > 0
+            ? ` | 图片=${effectiveUnsentImages.length}张 (${effectiveUnsentImages.map((a) => a.name).join(', ')})`
+            : '';
         options.log(
-          `[dry-run][拟执行指令回复] 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 引用=${messageId} | 回复="${parsedCmd.text}"`,
+          `[dry-run][拟执行指令回复] 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 引用=${messageId} | 回复="${finalReplyText}"${imgSuffix}`,
         );
         actions.push({
           type: 'comment_reply',
@@ -984,20 +1353,46 @@ async function executeTaskWatchWithToken(
           messageId,
           commentId: comment.id,
           command: parsedCmd.rawCommand,
-          replyText: parsedCmd.text,
+          replyText: finalReplyText,
+          imageCount: effectiveUnsentImages.length,
         });
         continue;
       }
 
       try {
-        const replyMsgId = await botQuoteReplyToMessage(client, messageId, parsedCmd.text);
+        let uploadedImages: UploadedTaskImage[] = [];
+        if (effectiveUnsentImages.length > 0) {
+          uploadedImages = await uploadTaskImagesForReply({
+            client,
+            accessToken: token.access_token,
+            attachments: effectiveUnsentImages,
+            downloadAttachment: options.downloadAttachment,
+            uploadImage: options.uploadImage,
+          });
+        }
+        const replyPayload = buildOutboundMessagePayload(
+          finalReplyText,
+          uploadedImages.map((item) => item.imageKey),
+        );
+        const replyMsgId = await botQuoteReplyToMessage(client, messageId, replyPayload);
+        for (const item of uploadedImages) {
+          store.markAttachmentSent({
+            attachmentGuid: item.attachment.guid,
+            taskGuid: task.guid,
+            commentId: comment.id,
+            fileName: item.attachment.name,
+            imageKey: item.imageKey,
+          });
+        }
+        const storedReplyText =
+          finalReplyText || (uploadedImages.length > 0 ? `[图片 x${uploadedImages.length}]` : '');
         store.markCommentProcessed({
           commentId: comment.id,
           taskGuid: task.guid,
           command: parsedCmd.rawCommand,
           status: 'sent',
           replyMessageId: replyMsgId,
-          replyText: parsedCmd.text,
+          replyText: storedReplyText,
         });
         commentRepliesSentCount += 1;
         actions.push({
@@ -1009,20 +1404,23 @@ async function executeTaskWatchWithToken(
           messageId,
           commentId: comment.id,
           command: parsedCmd.rawCommand,
-          replyText: parsedCmd.text,
+          replyText: finalReplyText,
           replyMessageId: replyMsgId,
+          imageCount: uploadedImages.length,
         });
+        const imgLogPart = uploadedImages.length > 0 ? ` | 图片=${uploadedImages.length}张` : '';
         options.log(
-          `✅ 已按指令引用回复原群 | 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 引用=${messageId} | reply_id=${replyMsgId ?? 'unknown'} | 内容="${parsedCmd.text}"`,
+          `✅ 已按指令引用回复原群 | 群=${chatName ?? chatId} | 待办="${task.summary}" | 指令=${parsedCmd.rawCommand} | 引用=${messageId} | reply_id=${replyMsgId ?? 'unknown'}${imgLogPart} | 内容="${storedReplyText}"`,
         );
         if (config.taskWatch.feedbackComment) {
+          const feedbackContent =
+            uploadedImages.length > 0 && finalReplyText
+              ? `✅ 机器人已引用回复原群「${chatName ?? chatId}」（含 ${uploadedImages.length} 张图片）：${finalReplyText}`
+              : uploadedImages.length > 0
+                ? `✅ 机器人已引用回复原群「${chatName ?? chatId}」：已发送 ${uploadedImages.length} 张图片`
+                : `✅ 机器人已引用回复原群「${chatName ?? chatId}」：${finalReplyText}`;
           try {
-            await postTaskFeedbackComment(
-              client,
-              token.access_token,
-              task.guid,
-              `✅ 机器人已引用回复原群「${chatName ?? chatId}」：${parsedCmd.text}`,
-            );
+            await postTaskFeedbackComment(client, token.access_token, task.guid, feedbackContent);
           } catch {
             // Best-effort feedback comment.
           }
@@ -1035,7 +1433,7 @@ async function executeTaskWatchWithToken(
           taskGuid: task.guid,
           command: parsedCmd.rawCommand,
           status: 'failed',
-          replyText: parsedCmd.text,
+          replyText: finalReplyText,
         });
         actions.push({
           type: 'error',
@@ -1051,6 +1449,18 @@ async function executeTaskWatchWithToken(
         options.log(
           `❌ 指令回复原群失败 | 群=${chatName ?? chatId} | 待办="${task.summary}" | comment_id=${comment.id} | ${errText}`,
         );
+        if (config.taskWatch.feedbackComment && effectiveUnsentImages.length > 0) {
+          try {
+            await postTaskFeedbackComment(
+              client,
+              token.access_token,
+              task.guid,
+              `⚠️ 未发送原群：待办图片附件上传或回复原群失败（${errText}）。`,
+            );
+          } catch {
+            // Best-effort feedback comment.
+          }
+        }
       }
     }
   }
@@ -1301,6 +1711,8 @@ export async function pollTaskWatchOnce(
         nowMs,
         log,
         maxCommentCheckTasks,
+        downloadAttachment: options.downloadAttachment,
+        uploadImage: options.uploadImage,
       });
     } catch (err) {
       if (!options.token && isTokenExpiredError(err)) {
@@ -1313,6 +1725,8 @@ export async function pollTaskWatchOnce(
           nowMs,
           log,
           maxCommentCheckTasks,
+          downloadAttachment: options.downloadAttachment,
+          uploadImage: options.uploadImage,
         });
       }
       throw err;

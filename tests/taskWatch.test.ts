@@ -8,9 +8,15 @@ import { loadConfig } from '../src/config.js';
 import type { StoredUserToken } from '../src/atMeTodo/oauth.js';
 import {
   formatDmWithContext,
+  hasInlineImagePlaceholder,
   parseCommentCommand,
   parseTaskOrigin,
+  stripInlineImagePlaceholders,
 } from '../src/taskWatch/parser.js';
+import {
+  buildOutboundMessagePayload,
+  isSupportedImageAttachment,
+} from '../src/taskWatch/media.js';
 import { TaskWatchStore } from '../src/taskWatch/store.js';
 import { BotChatMembershipCache, pollTaskWatchOnce } from '../src/taskWatch/service.js';
 
@@ -63,7 +69,7 @@ test('parseTaskOrigin parses group metadata and excludes p2p tasks', () => {
   assert.equal(parseTaskOrigin('普通手动待办，无消息来源').isGroup, false);
 });
 
-test('parseCommentCommand supports /reply, /done, /ack and ignores normal or feedback comments', () => {
+test('parseCommentCommand supports /reply, /reply-img, /done, /ack, /dm and detects inline image placeholders', () => {
   const templates = {
     ackTemplate: '已收到，已加入待办',
     doneTemplate: '已完成，请查收',
@@ -73,42 +79,95 @@ test('parseCommentCommand supports /reply, /done, /ack and ignores normal or fee
     action: 'reply',
     rawCommand: '/reply',
     text: '明天上午同步进度',
+    hasExplicitText: true,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/回复 已经修好了', templates), {
     action: 'reply',
     rawCommand: '/回复',
     text: '已经修好了',
+    hasExplicitText: true,
+    containsInlineImagePlaceholder: false,
+  });
+  assert.deepEqual(parseCommentCommand('/reply  \n[Image]可以，没有什么问题', templates), {
+    action: 'reply',
+    rawCommand: '/reply',
+    text: '[Image]可以，没有什么问题',
+    hasExplicitText: true,
+    containsInlineImagePlaceholder: true,
+  });
+  assert.deepEqual(parseCommentCommand('/reply-img 请看截图', templates), {
+    action: 'reply',
+    rawCommand: '/reply-img',
+    text: '请看截图',
+    hasExplicitText: true,
+    requireImageAttachment: true,
+    containsInlineImagePlaceholder: false,
+  });
+  assert.deepEqual(parseCommentCommand('/回复图', templates), {
+    action: 'reply',
+    rawCommand: '/回复图',
+    text: '',
+    hasExplicitText: false,
+    requireImageAttachment: true,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/done', templates), {
     action: 'done',
     rawCommand: '/done',
     text: '已完成，请查收',
+    hasExplicitText: false,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/reply', templates), {
     action: 'done',
     rawCommand: '/reply',
     text: '已完成，请查收',
+    hasExplicitText: false,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/ack', templates), {
     action: 'ack',
     rawCommand: '/ack',
     text: '已收到，已加入待办',
+    hasExplicitText: false,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/dm 好的', templates), {
     action: 'dm',
     rawCommand: '/dm',
     text: '好的',
+    hasExplicitText: true,
+    containsInlineImagePlaceholder: false,
   });
   assert.deepEqual(parseCommentCommand('/私聊 稍后处理', templates), {
     action: 'dm',
     rawCommand: '/私聊',
     text: '稍后处理',
+    hasExplicitText: true,
+    containsInlineImagePlaceholder: false,
   });
-  assert.equal(parseCommentCommand('/dm', templates), null);
+  assert.deepEqual(parseCommentCommand('/dm', templates), {
+    action: 'dm',
+    rawCommand: '/dm',
+    text: '',
+    hasExplicitText: false,
+    containsInlineImagePlaceholder: false,
+  });
+
+  assert.equal(hasInlineImagePlaceholder('[Image]说明'), true);
+  assert.equal(hasInlineImagePlaceholder('前缀[图片]后缀'), true);
+  assert.equal(hasInlineImagePlaceholder('普通文本'), false);
+  assert.equal(stripInlineImagePlaceholders('[Image]可以，没有什么问题'), '可以，没有什么问题');
+  assert.equal(stripInlineImagePlaceholders('[Image]\n[图片]'), '');
 
   assert.equal(
     formatDmWithContext({ ownerName: '梁鹏展', taskSummary: '支持投研agent查看应用页面', replyText: '好的' }),
     '【梁鹏展的待办回复】关于「支持投研agent查看应用页面」：\n好的',
+  );
+  assert.equal(
+    formatDmWithContext({ ownerName: '梁鹏展', taskSummary: '支持投研agent查看应用页面', replyText: '' }),
+    '【梁鹏展的待办回复】关于「支持投研agent查看应用页面」：',
   );
 
   assert.equal(parseCommentCommand('普通备注信息', templates), null);
@@ -116,6 +175,73 @@ test('parseCommentCommand supports /reply, /done, /ack and ignores normal or fee
   assert.equal(parseCommentCommand('✅ 机器人已私聊发送给「苗鑫」：好的', templates), null);
   assert.equal(parseCommentCommand('⚠️ 无法回复原群：机器人不在群里', templates), null);
   assert.equal(parseCommentCommand('⚠️ 无法私聊发送：缺少 open_id', templates), null);
+  assert.equal(parseCommentCommand('⚠️ 未发送原群：检测到评论中直接粘贴了图片', templates), null);
+  assert.equal(parseCommentCommand('⚠️ 未发送私聊：检测到评论中直接粘贴了图片', templates), null);
+});
+
+test('media helpers filter supported image attachments and construct text/image/post payloads', () => {
+  assert.equal(
+    isSupportedImageAttachment({
+      guid: 'att_1',
+      name: 'ScreenShot.PNG',
+      size: 1024,
+      url: 'https://example.com/1.png',
+    }),
+    true,
+  );
+  assert.equal(
+    isSupportedImageAttachment({
+      guid: 'att_2',
+      name: 'report.pdf',
+      size: 1024,
+      url: 'https://example.com/2.pdf',
+    }),
+    false,
+  );
+  assert.equal(
+    isSupportedImageAttachment({
+      guid: 'att_3',
+      name: 'huge.jpg',
+      size: 11 * 1024 * 1024,
+      url: 'https://example.com/3.jpg',
+    }),
+    false,
+  );
+  assert.equal(
+    isSupportedImageAttachment({
+      guid: 'att_4',
+      name: 'empty.png',
+      size: 0,
+      url: 'https://example.com/4.png',
+    }),
+    false,
+  );
+
+  assert.deepEqual(buildOutboundMessagePayload('纯文字回复', []), {
+    msgType: 'text',
+    content: JSON.stringify({ text: '纯文字回复' }),
+    imageCount: 0,
+  });
+
+  assert.deepEqual(buildOutboundMessagePayload('', ['img_single']), {
+    msgType: 'image',
+    content: JSON.stringify({ image_key: 'img_single' }),
+    imageCount: 1,
+  });
+
+  const postPayload = buildOutboundMessagePayload('第一行\n第二行', ['img_1', 'img_2']);
+  assert.equal(postPayload.msgType, 'post');
+  assert.equal(postPayload.imageCount, 2);
+  assert.deepEqual(JSON.parse(postPayload.content), {
+    zh_cn: {
+      content: [
+        [{ tag: 'text', text: '第一行' }],
+        [{ tag: 'text', text: '第二行' }],
+        [{ tag: 'img', image_key: 'img_1' }],
+        [{ tag: 'img', image_key: 'img_2' }],
+      ],
+    },
+  });
 });
 
 test('TaskWatchStore persists baseline, watched tasks, and processed comments', () => {
@@ -143,16 +269,26 @@ test('TaskWatchStore persists baseline, watched tasks, and processed comments', 
       replyMessageId: 'om_reply_2',
       replyText: '已完成',
     });
+    s1.markAttachmentSent({
+      attachmentGuid: 'att_1',
+      taskGuid: 'guid_1',
+      commentId: 'cmt_1',
+      fileName: 'shot.png',
+      imageKey: 'img_v3_1',
+    });
     s1.close();
 
     const s2 = new TaskWatchStore(dbPath);
     assert.equal(s2.getBaselineTimeMs(), 1797837000000);
     assert.equal(s2.getTask('guid_1')?.ackStatus, 'sent');
     assert.equal(s2.hasProcessedComment('cmt_1'), true);
+    assert.equal(s2.hasSentAttachment('att_1'), true);
+    assert.equal(s2.hasSentAttachment('att_other'), false);
     assert.deepEqual(s2.getStats(), {
       watchedTasks: 1,
       processedComments: 1,
       sentReplies: 2,
+      sentAttachments: 1,
     });
     s2.close();
   } finally {
@@ -640,6 +776,321 @@ test('pollTaskWatchOnce executes /dm on p2p tasks with context and guides when /
     });
     assert.equal(r2.commentRepliesSentCount, 0);
     assert.equal(dmSent.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('pollTaskWatchOnce blocks inline [Image] without task attachments and forwards uploaded task attachments with dedup', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-tw-img-'));
+  try {
+    const cfg = makeTestConfig(tmpDir);
+    const myOpenId = 'ou_me';
+    const t0 = 1797855000_000;
+
+    const preStore = new TaskWatchStore(cfg.taskWatch.dbPath);
+    preStore.setBaselineTimeMs(t0 - 3600_000);
+    preStore.setDoneBaselineTimeMs(t0 - 3600_000);
+    preStore.upsertTask({
+      taskGuid: 'task_grp_img',
+      chatId: 'oc_bot_in',
+      chatName: '神兽AIW-Solo',
+      messageId: 'om_grp_img',
+      summary: '确认界面截图',
+      ackStatus: 'sent',
+    });
+    preStore.close();
+
+    const fakeToken: StoredUserToken = {
+      access_token: 'u-valid',
+      refresh_token: 'u-refresh',
+      token_type: 'Bearer',
+      expires_at: t0 + 3600_000,
+      open_id: myOpenId,
+      name: '梁鹏展',
+      obtained_at: new Date(t0).toISOString(),
+    };
+
+    const groupReplies: Array<{ messageId: string; msgType: string; content: unknown }> = [];
+    const dmMessages: Array<{ receiveId: string; msgType: string; content: unknown }> = [];
+    const feedbacks: Array<{ taskGuid: string; content: string }> = [];
+    const downloadedUrls: string[] = [];
+    const uploadedFiles: string[] = [];
+
+    let attachmentsByTask: Record<
+      string,
+      Array<{ guid: string; name: string; size: number; url: string }>
+    > = {
+      task_grp_img: [],
+      task_p2p_img: [],
+    };
+    let commentsByTask: Record<
+      string,
+      Array<{ id: string; content: string; creator: { id: string } }>
+    > = {
+      task_grp_img: [
+        {
+          id: 'cmt_inline_block',
+          content: '/reply  \n[Image]可以，没有什么问题',
+          creator: { id: myOpenId },
+        },
+        {
+          id: 'cmt_reply_img_missing',
+          content: '/reply-img 截图见下',
+          creator: { id: myOpenId },
+        },
+      ],
+      task_p2p_img: [
+        {
+          id: 'cmt_dm_inline_block',
+          content: '/dm [图片]看一下这个',
+          creator: { id: myOpenId },
+        },
+      ],
+    };
+
+    const mockClient = {
+      im: {
+        v1: {
+          chat: {
+            list: async () => ({
+              code: 0,
+              data: { has_more: false, items: [{ chat_id: 'oc_bot_in', name: '神兽AIW-Solo' }] },
+            }),
+          },
+          message: {
+            reply: async (payload: {
+              path: { message_id: string };
+              data: { msg_type: string; content: string };
+            }) => {
+              groupReplies.push({
+                messageId: payload.path.message_id,
+                msgType: payload.data.msg_type,
+                content: JSON.parse(payload.data.content),
+              });
+              return { code: 0, data: { message_id: `om_img_reply_${groupReplies.length}` } };
+            },
+            create: async (payload: {
+              data: { receive_id: string; msg_type: string; content: string };
+            }) => {
+              dmMessages.push({
+                receiveId: payload.data.receive_id,
+                msgType: payload.data.msg_type,
+                content: JSON.parse(payload.data.content),
+              });
+              return { code: 0, data: { message_id: `om_img_dm_${dmMessages.length}` } };
+            },
+          },
+        },
+      },
+      task: {
+        v2: {
+          task: {
+            list: async (payload: { params?: { completed?: boolean } }) => ({
+              code: 0,
+              data: {
+                has_more: false,
+                items: payload.params?.completed
+                  ? []
+                  : [
+                      {
+                        guid: 'task_grp_img',
+                        summary: '确认界面截图',
+                        created_at: String(t0 - 60_000),
+                        updated_at: String(t0 - 4_000),
+                        description:
+                          '来源：群聊 @我 · 神兽AIW-Solo (oc_bot_in)\n发送人：张三 (ou_zs)\nmessage_id：om_grp_img',
+                      },
+                      {
+                        guid: 'task_p2p_img',
+                        summary: '私聊传图核对',
+                        created_at: String(t0 - 60_000),
+                        updated_at: String(t0 - 5_000),
+                        description:
+                          '来源：私聊消息 · oc_p2p_img\n发送人：苗鑫 (ou_mx)\nmessage_id：om_p2p_img',
+                      },
+                    ],
+              },
+            }),
+          },
+          comment: {
+            list: async (payload: { params: { resource_id: string } }) => ({
+              code: 0,
+              data: { has_more: false, items: commentsByTask[payload.params.resource_id] ?? [] },
+            }),
+            create: async (payload: { data: { resource_id: string; content: string } }) => {
+              feedbacks.push({
+                taskGuid: payload.data.resource_id,
+                content: payload.data.content,
+              });
+              return { code: 0, data: { comment: { id: `cmt_fb_${feedbacks.length}` } } };
+            },
+          },
+          attachment: {
+            list: async (payload: { params: { resource_id: string } }) => ({
+              code: 0,
+              data: {
+                has_more: false,
+                items: attachmentsByTask[payload.params.resource_id] ?? [],
+              },
+            }),
+          },
+        },
+      },
+    } as unknown as lark.Client;
+
+    const fakeDownload = async (url: string) => {
+      downloadedUrls.push(url);
+      return Buffer.from('fake-png-binary');
+    };
+    const fakeUpload = async (_client: lark.Client, _buf: Buffer, fileName?: string) => {
+      uploadedFiles.push(fileName ?? 'unknown');
+      return `img_v3_mock_${uploadedFiles.length}`;
+    };
+
+    const cache = new BotChatMembershipCache();
+
+    // 1. 无待办附件时，含 [Image]/[图片] 与 /reply-img 全部被拦截，不向群或私聊发字面 "[Image]"
+    const r1 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      downloadAttachment: fakeDownload,
+      uploadImage: fakeUpload,
+      logger: () => {},
+    });
+    assert.equal(r1.commentRepliesSentCount, 0);
+    assert.equal(groupReplies.length, 0);
+    assert.equal(dmMessages.length, 0);
+    assert.equal(feedbacks.length, 3);
+    assert.match(feedbacks[0].content, /未发送原群.*附件/);
+    assert.match(feedbacks[1].content, /未发送原群.*\/reply-img/);
+    assert.match(feedbacks[2].content, /未发送私聊.*附件/);
+
+    // 2. 上传图片附件（并混入一个 PDF 附件验证自动过滤非图片），分别发：
+    //    - 群聊图文 /reply [Image]可以，没有什么问题 -> 剥离 [Image]，发 post 图文混排
+    //    - 群聊后续纯文本 /reply 补充说明 -> 不重复发已发过的图片，走纯 text
+    //    - 私聊纯图 /dm -> 带来源上下文 + 图片走 post
+    attachmentsByTask = {
+      task_grp_img: [
+        { guid: 'att_pdf_ignore', name: 'spec.pdf', size: 2048, url: 'https://files.test/spec.pdf' },
+        { guid: 'att_grp_1', name: 'ok.png', size: 4096, url: 'https://files.test/ok.png' },
+      ],
+      task_p2p_img: [
+        { guid: 'att_dm_1', name: 'proof.webp', size: 3072, url: 'https://files.test/proof.webp' },
+      ],
+    };
+    commentsByTask = {
+      task_grp_img: [
+        ...commentsByTask.task_grp_img,
+        {
+          id: 'cmt_grp_img_post',
+          content: '/reply [Image]可以，没有什么问题',
+          creator: { id: myOpenId },
+        },
+        {
+          id: 'cmt_grp_text_followup',
+          content: '/reply 补充一句文字',
+          creator: { id: myOpenId },
+        },
+      ],
+      task_p2p_img: [
+        ...commentsByTask.task_p2p_img,
+        {
+          id: 'cmt_dm_img_only',
+          content: '/dm',
+          creator: { id: myOpenId },
+        },
+      ],
+    };
+
+    const r2 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0 + 5_000,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      downloadAttachment: fakeDownload,
+      uploadImage: fakeUpload,
+      logger: () => {},
+    });
+    assert.equal(r2.commentRepliesSentCount, 3);
+    assert.deepEqual(uploadedFiles, ['ok.png', 'proof.webp']);
+    assert.deepEqual(downloadedUrls, ['https://files.test/ok.png', 'https://files.test/proof.webp']);
+
+    assert.equal(groupReplies.length, 2);
+    assert.deepEqual(groupReplies[0], {
+      messageId: 'om_grp_img',
+      msgType: 'post',
+      content: {
+        zh_cn: {
+          content: [
+            [{ tag: 'text', text: '可以，没有什么问题' }],
+            [{ tag: 'img', image_key: 'img_v3_mock_1' }],
+          ],
+        },
+      },
+    });
+    assert.deepEqual(groupReplies[1], {
+      messageId: 'om_grp_img',
+      msgType: 'text',
+      content: { text: '补充一句文字' },
+    });
+
+    assert.equal(dmMessages.length, 1);
+    assert.deepEqual(dmMessages[0], {
+      receiveId: 'ou_mx',
+      msgType: 'post',
+      content: {
+        zh_cn: {
+          content: [
+            [{ tag: 'text', text: '【梁鹏展的待办回复】关于「私聊传图核对」：' }],
+            [{ tag: 'img', image_key: 'img_v3_mock_2' }],
+          ],
+        },
+      },
+    });
+
+    // 3. 再上传第二张群聊图片并仅评论无参数 `/reply` -> 走纯 image 消息，不附带固定完成模板
+    //    私聊再发空 `/dm`（无新图无文字）-> 拦截跳过，不发空私聊
+    attachmentsByTask = {
+      ...attachmentsByTask,
+      task_grp_img: [
+        ...attachmentsByTask.task_grp_img,
+        { guid: 'att_grp_2', name: 'pure.jpg', size: 2048, url: 'https://files.test/pure.jpg' },
+      ],
+    };
+    commentsByTask = {
+      task_grp_img: [
+        ...commentsByTask.task_grp_img,
+        { id: 'cmt_grp_pure_img', content: '/reply', creator: { id: myOpenId } },
+      ],
+      task_p2p_img: [
+        ...commentsByTask.task_p2p_img,
+        { id: 'cmt_dm_empty_again', content: '/dm', creator: { id: myOpenId } },
+      ],
+    };
+
+    const r3 = await pollTaskWatchOnce(cfg, {
+      dryRun: false,
+      nowMs: t0 + 10_000,
+      client: mockClient,
+      token: fakeToken,
+      botChatCache: cache,
+      downloadAttachment: fakeDownload,
+      uploadImage: fakeUpload,
+      logger: () => {},
+    });
+    assert.equal(r3.commentRepliesSentCount, 1);
+    assert.equal(groupReplies.length, 3);
+    assert.deepEqual(groupReplies[2], {
+      messageId: 'om_grp_img',
+      msgType: 'image',
+      content: { image_key: 'img_v3_mock_3' },
+    });
+    assert.equal(dmMessages.length, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

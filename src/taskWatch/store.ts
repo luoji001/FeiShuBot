@@ -27,6 +27,7 @@ export type CommentProcessStatus =
   | 'skipped_non_command'
   | 'skipped_bot_not_in_chat'
   | 'skipped_filtered'
+  | 'skipped_inline_image'
   | 'failed';
 
 export interface WatchedTaskRecord {
@@ -123,6 +124,15 @@ export class TaskWatchStore {
         processed_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_processed_comments_time ON processed_comments(processed_at DESC);
+      CREATE TABLE IF NOT EXISTS sent_attachments (
+        attachment_guid TEXT PRIMARY KEY,
+        task_guid TEXT NOT NULL,
+        comment_id TEXT NOT NULL,
+        file_name TEXT,
+        image_key TEXT,
+        sent_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sent_attachments_task ON sent_attachments(task_guid);
     `);
 
     // 兼容存量库：若已有 watched_tasks 表缺 done_status / done_reply_message_id 列，安全补列
@@ -241,6 +251,34 @@ export class TaskWatchStore {
     return stmt.get(commentId) !== undefined;
   }
 
+  hasSentAttachment(attachmentGuid: string): boolean {
+    const stmt = this.db.prepare('SELECT 1 FROM sent_attachments WHERE attachment_guid = ? LIMIT 1');
+    return stmt.get(attachmentGuid) !== undefined;
+  }
+
+  markAttachmentSent(record: {
+    attachmentGuid: string;
+    taskGuid: string;
+    commentId: string;
+    fileName?: string;
+    imageKey?: string;
+    sentAt?: string;
+  }): void {
+    const stmt = this.db.prepare(`
+      INSERT OR REPLACE INTO sent_attachments (
+        attachment_guid, task_guid, comment_id, file_name, image_key, sent_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      record.attachmentGuid,
+      record.taskGuid,
+      record.commentId,
+      record.fileName ?? null,
+      record.imageKey ?? null,
+      record.sentAt ?? new Date().toISOString(),
+    );
+  }
+
   markCommentProcessed(record: {
     commentId: string;
     taskGuid: string;
@@ -266,7 +304,12 @@ export class TaskWatchStore {
     );
   }
 
-  getStats(): { watchedTasks: number; processedComments: number; sentReplies: number } {
+  getStats(): {
+    watchedTasks: number;
+    processedComments: number;
+    sentReplies: number;
+    sentAttachments: number;
+  } {
     const t = this.db.prepare('SELECT COUNT(*) AS cnt FROM watched_tasks').get() as { cnt?: number };
     const c = this.db.prepare('SELECT COUNT(*) AS cnt FROM processed_comments').get() as { cnt?: number };
     const s1 = this.db
@@ -278,10 +321,14 @@ export class TaskWatchStore {
     const s3 = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM processed_comments WHERE status = 'sent'")
       .get() as { cnt?: number };
+    const a = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM sent_attachments')
+      .get() as { cnt?: number };
     return {
       watchedTasks: Number(t?.cnt ?? 0),
       processedComments: Number(c?.cnt ?? 0),
       sentReplies: Number(s1?.cnt ?? 0) + Number(s2?.cnt ?? 0) + Number(s3?.cnt ?? 0),
+      sentAttachments: Number(a?.cnt ?? 0),
     };
   }
 
